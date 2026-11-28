@@ -536,8 +536,23 @@ export default function App() {
 
   // User Key On / Off handler (shared by Web MIDI, Acoustic Mic, touch keyboard, and laptop keyboard)
   const handleUserKeyOn = useCallback(
-    (midi: number, velocity: number, source: 'midi' | 'mic' | 'touch') => {
+    (
+      midi: number,
+      velocity: number,
+      source: 'midi' | 'mic' | 'touch',
+      detectedAtMs?: number
+    ) => {
       if (midi < 21 || midi > 108) return;
+
+      // The neural detector reports a note ~40 ms after it was struck. Its
+      // onset timestamp is latency-compensated, so judging at the physical
+      // strike time keeps « parfait / en retard » honest.
+      const strikeDelaySec =
+        detectedAtMs !== undefined
+          ? Math.min(0.25, Math.max(0, (performance.now() - detectedAtMs) / 1000))
+          : 0;
+      const judgedScoreTime =
+        playbackRef.current.currentTime - strikeDelaySec * (tempoPercent / 100);
 
       if (source === 'touch') {
         if (!midiStatus.connected) {
@@ -607,7 +622,7 @@ export default function App() {
       if (practiceMode === 'rhythm' && playbackRef.current.isPlaying) {
         const res = evaluateRhythmKeyPress({
           playedMidi: midi,
-          currentTime: playbackRef.current.currentTime,
+          currentTime: judgedScoreTime,
           notes: activePiece.notes,
           handMode: settings.handMode,
           judgedNoteIds: judgedNoteIdsRef.current,
@@ -837,6 +852,17 @@ export default function App() {
       // 1) Free-Play / Écoute polyphonic mode with explicit onsets AND releases
       // 2) Partition-guided Wait / Rhythm mode with Wait-chord latching!
       let latestMicLevel = 0;
+      // The neural model is expensive: only let it run when the current mode
+      // is actually listening, and pause it during Écoute playback or when
+      // the transport is idle. setDetectionActive is a cheap no-op otherwise.
+      const micShouldListen =
+        tp.micActive &&
+        !tp.midiConnected &&
+        (tp.practiceMode === 'free' ||
+          (tp.practiceMode === 'listen' && !pb.isPlaying) ||
+          (pb.isPlaying &&
+            (tp.practiceMode === 'wait' || tp.practiceMode === 'rhythm')));
+      micAudioInputService.setDetectionActive(micShouldListen);
       if (tp.micActive && !tp.midiConnected) {
         if (tp.practiceMode === 'free' || (tp.practiceMode === 'listen' && !pb.isPlaying)) {
           const freeMic = micAudioInputService.pollFreePolyphonicNotes();
@@ -917,7 +943,7 @@ export default function App() {
               latchedWaitMicMidisRef.current.add(midi);
             }
             micHoldExpiryRef.current.set(midi, nowMs + 260);
-            keyOnRef.current(midi, 92, 'mic');
+            keyOnRef.current(midi, 92, 'mic', micRes.triggeredAtMs.get(midi));
           }
         } else {
           const micRes = micAudioInputService.pollTargetNotes([]);

@@ -30,7 +30,7 @@ Tout tourne localement dans un seul onglet : pas de serveur, pas d'envoi de fich
 Autres outils : boucle A-B par mesure, respiration entre les boucles, progression automatique de tempo après une boucle réussie, métronome audio ou visuel, verrouillage d'écran tactile, wake-lock, installation PWA hors-ligne.
 
 **Sans câble**
-Le micro de la tablette est analysé localement (aucun envoi réseau) : détection polyphonique jusqu'à 4 voix, rejet des fantômes d'octave et de quinte, latence de détection ~26 ms, calibration guidée du bruit de fond et de la frappe.
+Le micro de la tablette est analysé localement (aucun envoi réseau). Un réseau de neurones polyphonique ([PitchPlease](https://github.com/markusstrasser/pitchplease), MIT) tourne dans un `AudioWorklet` en WebAssembly SIMD : 88 touches suivies à ~86 trames/s, F1 0,68 en modèle `fast` (50 ms de latence) et 0,73 en modèle `piano` (40 ms) sur MAESTRO — contre 0,375 pour l'ancien sélecteur FFT. Le modèle léger est utilisé par défaut, et la latence du détecteur est compensée pour que le jugement rythmique colle à l'attaque réelle. Un repli spectral prend le relais si le WebAssembly ou les poids ne sont pas disponibles.
 
 ---
 
@@ -43,6 +43,23 @@ Le cœur du projet, réécrit pour ne plus perdre de notes et pour sonner comme 
 - **Programmation à l'horloge audio** : chaque note est planifiée ~180 ms à l'avance avec un curseur qui avance strictement, donc une image d'animation en retard ne peut plus faire disparaître une note. La lecture de la banque coûte un seul `AudioBufferSourceNode` par note, bien moins cher que des oscillateurs live.
 - **Réverbération hall** par réseau de délais (sans `ConvolverNode`, pour épargner les tablettes) et **limiteur** master.
 - Repli procédural instantané tant que la banque se rend : le premier tap n'est jamais muet.
+
+---
+
+## Détection des notes au micro
+
+Le détecteur est le point faible historique d'un compagnon de piano : un pic FFT manque les attaques douces et invente des octaves. Il est maintenant remplacé par un vrai modèle entraîné, sans rien envoyer sur le réseau.
+
+- **Modèle** de `@markusstrasser/pitchplease` (MIT, 86 425 paramètres, 545 Ko, zéro dépendance) exécuté dans un `AudioWorklet` : CQT en streaming et tête convolutive produisant les 88 probabilités de touches toutes les 11,6 ms, avec hystérésis on/off par touche (0,70 / 0,42). `fast` tourne par défaut (1× le coût audio, F1 0,679, 50 ms) ; sur une machine à ≥ 8 cœurs dont le thread audio reste sous 10 %, le service passe une fois à `piano` (2,1×, F1 0,729, 40 ms), sonde le résultat pendant 1 s et revient à `fast` si la charge dépasse 42 %.
+- **Assets auto-hébergés** : `scripts/copy-pitchplease-assets.mjs` copie `engine/` (worklet + noyaux WASM SIMD/relaxed) et `models/` dans `public/pitchplease/`, puis `assetBaseUrl` les pointe explicitement — un bundle Vite casserait sinon les chemins relatifs du paquet. Le service worker les met en cache à la première utilisation, donc la détection fonctionne aussi hors-ligne.
+- **Événements propres** : `src/utils/noteEventTracker.ts` transforme les trames en attaques et relâchers, avec anti-scintillement (2 trames), détection de re-attaque sur une touche encore résonnante et libération de sécurité à 6 s. Aucune note ne reste bloquée à l'écran.
+- **Compensation de latence** : chaque événement est horodaté de `performance.now()` moins `emitTime - time` du détecteur, et cet horodatage remonte jusqu'au jugement rythmique : « parfait / en retard » porte sur le geste physique, pas sur les ~40 ms de retard du modèle.
+- **Ciblage partition** : en modes Attente et Rythme, les attaques des 120 dernières millisecondes sont confrontées aux seules notes attendues, avec cooldown de 140 ms par touche. En Libre et Écoute, toute la polyphonie est transmise au clavier et au ruban visuel.
+- **Sobriété CPU** : `stats.cpuLoad` est surveillé dans le thread audio. Le noyau JavaScript (sans SIMD) reste toujours sur `fast`, une charge `piano` > 0,62 pendant ~0,5 s redescend sur `fast`, et le niveau du VU-mètre n'est échantillonné qu'à 20 Hz sur une fenêtre de 2048 échantillons — au lieu de copier 8192 échantillons à chaque image d'animation.
+- **Pause automatique** : le modèle ne tourne que lorsque le mode courant écoute vraiment. Pendant la lecture en mode Écoute, ou quand le transport est arrêté en Attente/Rythme, le détecteur est mis en pause (`togglePause`) et les touches sonnantes sont relâchées ; la reprise est immédiate, sans redemander le micro.
+- **Repli** : si l'`AudioWorklet`, le WASM ou les poids manquent, l'ancien détecteur spectral (Goertzel + peigne harmonique) reprend automatiquement, et la feuille de calibration indique lequel des deux moteurs écoute.
+
+La sensibilité de calibration (0,5× à 2×) déplace le seuil d'acceptation des probabilités autour du point de fonctionnement du modèle : plus strict dans une pièce bruyante, plus permissif sur un jeu très doux.
 
 ---
 
@@ -59,10 +76,10 @@ Les scores importés peuvent contenir des milliers de notes ; tout ce qui tourna
 
 ## Stack
 
-React 19 · TypeScript · Vite 8 · Tailwind CSS 4 · `vite-plugin-pwa` · `pdfjs-dist` · `jszip` · `lucide-react`
+React 19 · TypeScript · Vite 8 · Tailwind CSS 4 · `vite-plugin-pwa` · `pdfjs-dist` · `jszip` · `lucide-react` · `@markusstrasser/pitchplease`
 Gestionnaire de paquets : **Bun** (`bun.lock`).
 
-Pas de dépendance audio externe : tout le synthétiseur et le DSP sont écrits à la main sur la Web Audio API.
+Le synthétiseur et le DSP de repli sont écrits à la main sur la Web Audio API ; la détection temps réel s'appuie sur le modèle PitchPlease (MIT), auto-hébergé dans `public/pitchplease/`.
 
 ---
 
@@ -103,14 +120,16 @@ src/
     SettingsDrawer.tsx        réglages
   services/
     audioEngine.ts            synthé échantillonné, voix, réverbe, limiteur
-    micAudioInputService.ts   capture micro et boucle de détection
+    micAudioInputService.ts   capture micro, ciblage partition, repli DSP
+    neuralPitchDetector.ts    détecteur polyphonique PitchPlease (worklet + WASM)
     webMidiService.ts         Web MIDI + sustain
     libraryDb.ts              persistance IndexedDB
     pdfImportService.ts       rasterisation PDF
   utils/
     noteTimeline.ts           recherche binaire + curseur d'ordonnancement
     practiceEngine.ts         temps, mesures, boucles, jugements
-    acousticPitchEngine.ts    DSP : Goertzel, FFT, détection polyphonique
+    acousticPitchEngine.ts    DSP de repli : Goertzel, FFT, détection polyphonique
+    noteEventTracker.ts       trames de probabilités → attaques / relâchers
     midiParser.ts             parseur MIDI binaire
     musicXmlParser.ts         parseur MusicXML
     omrEngine.ts              reconnaissance de partition sur photo
@@ -122,14 +141,14 @@ src/
 
 ## Tests
 
-20 tests couvrent la notation, les signatures rythmiques, les jugements, les parseurs MIDI/MusicXML, l'OMR, le DSP polyphonique et l'ordonnancement (dont un test de régression qui prouve qu'une image d'animation de 900 ms ne fait perdre aucune note).
+28 tests couvrent la notation, les signatures rythmiques, les jugements, les parseurs MIDI/MusicXML, l'OMR, le DSP polyphonique, les événements du détecteur neuronal et l'ordonnancement (dont un test de régression qui prouve qu'une image d'animation de 900 ms ne fait perdre aucune note).
 
 ---
 
 ## Limites connues
 
 - Le rendu sonore n'est pas testé automatiquement (pas de sortie audio en CI) ; la programmation des notes l'est.
-- La détection micro reste sensible à l'acoustique de la pièce : la calibration est recommandée avant une séance.
+- La détection micro reste sensible à l'acoustique de la pièce : la calibration est recommandée avant une séance. Le modèle piano est optimisé pour le piano acoustique et électrique ; sur un timbre très éloigné (nappe de synthé, percussion), la précision baisse et le repli spectral peut être préférable.
 - L'OMR sur photo est volontairement conservateur ; l'éditeur de retouche sert à corriger les cas difficiles.
 - Interface pensée d'abord pour tablette en paysage ; en dessous de 400 px l'en-tête passe sur trois lignes.
 

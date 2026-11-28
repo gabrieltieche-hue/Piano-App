@@ -114,6 +114,7 @@ export const CalibrationMicroModal: React.FC<CalibrationMicroModalProps> = ({
 
   const liveBarPct = Math.min(100, Math.round(liveRms * 450));
   const calib = micAudioInputService.getCalibration();
+  const engineInfo = micAudioInputService.getEngineInfo();
 
   return (
     <div
@@ -155,7 +156,43 @@ export const CalibrationMicroModal: React.FC<CalibrationMicroModalProps> = ({
             <strong className="text-white block mb-1">
               Positionnement sur votre Yamaha :
             </strong>
-            Posez votre tablette sur le pupitre en veillant à ne pas obstruer le trou du microphone contre le rebord. Le moteur surveille uniquement les fréquences d’attaque des prochaines notes attendues : en mode micro, les modes <strong>Attente</strong> et <strong>Rythme</strong> valident dès l’attaque de la touche.
+            Posez votre tablette sur le pupitre en veillant à ne pas obstruer le trou du microphone contre le rebord. Le détecteur neuronal écoute toutes les notes jouées en même temps et les compare à la partition : <strong>Attente</strong> et <strong>Rythme</strong> valident dès l’attaque, <strong>Libre</strong> et <strong>Écoute</strong> suivent vos accords.
+          </div>
+
+          {/* Detection engine actually running */}
+          <div className="rounded-2xl bg-white/[0.03] border border-white/10 px-4 py-3 text-xs leading-relaxed">
+            {engineInfo.engine === 'neural' ? (
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-emerald-300">
+                <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400 animate-pulse" />
+                <span className="font-semibold">Détection neuronale active</span>
+                <span className="text-emerald-200/70">
+                  {engineInfo.modelLabel
+                    ? `modèle ${engineInfo.modelLabel}`
+                    : 'modèle piano'}
+                  {engineInfo.kernel ? ` · ${engineInfo.kernel}` : ''}
+                  {engineInfo.latencyMs ? ` · ${engineInfo.latencyMs} ms` : ''}
+                  {engineInfo.cpuLoad > 0
+                    ? ` · ${Math.round(engineInfo.cpuLoad * 100)} % CPU audio`
+                    : ''}
+                </span>
+              </div>
+            ) : engineInfo.engine === 'dsp' ? (
+              <div className="text-amber-300">
+                <span className="font-semibold">Repli spectral (DSP).</span>{' '}
+                <span className="text-amber-200/70">
+                  Le détecteur neuronal n’a pas pu démarrer
+                  {engineInfo.fallbackReason
+                    ? ` : ${engineInfo.fallbackReason}`
+                    : '.'}
+                </span>
+              </div>
+            ) : (
+              <div className="text-slate-400">
+                Détecteur neuronal{' '}
+                <strong className="text-slate-200">PitchPlease</strong> prêt
+                {' · '}modèle piano 545 Ko · chargé à l’activation du micro.
+              </div>
+            )}
           </div>
 
           {/* Live VU Meter */}

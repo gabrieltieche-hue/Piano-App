@@ -9,6 +9,7 @@ import {
   type FreePlayTrackerState,
 } from '../utils/acousticPitchEngine';
 import { audioEngine } from './audioEngine';
+import { NeuralPitchDetector } from './neuralPitchDetector';
 
 export interface MicInputStatus {
   active: boolean;
@@ -18,7 +19,32 @@ export interface MicInputStatus {
   sampleRate: number;
 }
 
+export interface MicEngineInfo {
+  engine: 'neural' | 'dsp' | 'idle';
+  modelLabel: string | null;
+  kernel: string | null;
+  cpuLoad: number;
+  latencyMs: number | null;
+  fallbackReason: string | null;
+}
+
 const CALIBRATION_STORAGE_KEY = 'midee-mic-calibration-v1';
+
+/**
+ * A note must have been detected this recently to validate a score note. Kept
+ * short (a few animation frames) so a buffered onset can never distort the
+ * rhythm judgment, which uses the onset timestamp below.
+ */
+const TARGET_ONSET_WINDOW_MS = 120;
+const TARGET_COOLDOWN_MS = 140;
+const ONSET_LOG_TTL_MS = 800;
+
+const MODEL_LABELS: Record<string, string> = {
+  fast: 'Rapide',
+  piano: 'Piano',
+  voice: 'Voix',
+  fft: 'FFT',
+};
 
 export function loadSavedCalibration(): CalibrationProfile {
   try {
@@ -38,9 +64,21 @@ export function saveCalibration(profile: CalibrationProfile): void {
   }
 }
 
+interface BufferedOnset {
+  id: number;
+  midi: number;
+  atMs: number;
+  prob: number;
+  consumed: boolean;
+}
+
 /**
  * Captures raw mono microphone audio using the single shared AudioContext.
- * Supports both partition-guided 8192-sample detection and polyphonic Free-Play detection.
+ *
+ * Detection runs on the neural PitchPlease engine when it is available, and
+ * falls back to the in-house spectral DSP when the AudioWorklet, WASM or the
+ * model files cannot be used. Either way the caller polls the same two entry
+ * points, so the practice modes do not care which engine answered.
  */
 class MicAudioInputService {
   private sourceNode: MediaStreamAudioSourceNode | null = null;
@@ -57,6 +95,26 @@ class MicAudioInputService {
   private active = false;
   private calibrated = false;
   private sampleRate = 48000;
+  private lastLevelAtMs = 0;
+  private cachedLevel = 0;
+
+  private readonly neural = new NeuralPitchDetector();
+  private neuralActive = false;
+  private detectionActive = true;
+  private fallbackReason: string | null = null;
+  private activeNeuralMidis = new Set<number>();
+  private onsetLog: BufferedOnset[] = [];
+  private nextOnsetId = 1;
+
+  constructor() {
+    this.neural.setFailureHandler((message) => {
+      this.neuralActive = false;
+      this.fallbackReason = message;
+      this.activeNeuralMidis.clear();
+      this.onsetLog = [];
+      this.previousEnergies.clear();
+    });
+  }
 
   public getCalibration(): CalibrationProfile {
     return this.calibration;
@@ -67,6 +125,7 @@ class MicAudioInputService {
       ...this.calibration,
       sensitivity,
     };
+    this.neural.setSensitivity(sensitivity);
     saveCalibration(this.calibration);
     return this.calibration;
   }
@@ -79,11 +138,58 @@ class MicAudioInputService {
     return this.calibrated;
   }
 
+  /** Which engine actually answers the polls, for the calibration sheet. */
+  public getEngineInfo(): MicEngineInfo {
+    const neuralState = this.neural.getState();
+    if (this.neuralActive) {
+      return {
+        engine: 'neural',
+        modelLabel: neuralState.model
+          ? MODEL_LABELS[neuralState.model] ?? neuralState.model
+          : null,
+        kernel: neuralState.kernel,
+        cpuLoad: neuralState.cpuLoad,
+        latencyMs: neuralState.latencyMs,
+        fallbackReason: null,
+      };
+    }
+    return {
+      engine: this.active ? 'dsp' : 'idle',
+      modelLabel: null,
+      kernel: null,
+      cpuLoad: 0,
+      latencyMs: null,
+      fallbackReason: this.fallbackReason,
+    };
+  }
+
+  /**
+   * Tells the neural engine whether the current mode actually needs it. The
+   * app calls this every frame; it is a no-op unless the state flips.
+   */
+  public setDetectionActive(active: boolean): void {
+    if (this.detectionActive === active) return;
+    this.detectionActive = active;
+    if (!this.neuralActive) return;
+    this.neural.setPaused(!active);
+    if (!active) {
+      this.activeNeuralMidis.clear();
+      this.onsetLog = [];
+    }
+  }
+
   public resetTargetTracking(): void {
     this.previousEnergies.clear();
+    this.onsetLog = [];
   }
 
   public resetFreeTracking(): number[] {
+    if (this.isNeuralReady()) {
+      const released = this.neural.reset();
+      this.activeNeuralMidis.clear();
+      this.onsetLog = [];
+      return released;
+    }
     const stuckActive = Array.from(this.freeTracker.activeNotes.keys());
     this.freeTracker = createFreePlayTrackerState();
     this.lastFreePollMs = 0;
@@ -94,7 +200,10 @@ class MicAudioInputService {
    * Temporarily suppresses mic onset triggers when tablet speakers emit demo notes.
    */
   public notifySynthPlayback(durationMs = 240): void {
-    this.synthMuteUntilMs = Math.max(this.synthMuteUntilMs, performance.now() + durationMs);
+    this.synthMuteUntilMs = Math.max(
+      this.synthMuteUntilMs,
+      performance.now() + durationMs
+    );
   }
 
   public async start(): Promise<MicInputStatus> {
@@ -161,6 +270,25 @@ class MicAudioInputService {
       this.lastTriggerTimesMs.clear();
       this.freeTracker = createFreePlayTrackerState();
       this.lastFreePollMs = 0;
+      this.onsetLog = [];
+      this.activeNeuralMidis.clear();
+      this.synthMuteUntilMs = 0;
+      this.fallbackReason = null;
+      this.neuralActive = false;
+      this.detectionActive = true;
+
+      // The stream is already open, so the neural engine can reuse it instead
+      // of prompting again. If anything about it fails, the DSP keeps working.
+      const neuralResult = await this.neural.start(
+        stream,
+        this.calibration.sensitivity
+      );
+      this.neuralActive = neuralResult.ok;
+      this.fallbackReason = neuralResult.ok ? null : neuralResult.error;
+      this.lastLevelAtMs = 0;
+      // The neural engine only needs the RMS for the VU meter: a 2048-sample
+      // window is plenty, and the DSP fallback restores 8192 if it takes over.
+      this.configureAnalyser(neuralResult.ok ? 2048 : 8192);
 
       try {
         if (localStorage.getItem(CALIBRATION_STORAGE_KEY)) {
@@ -194,6 +322,13 @@ class MicAudioInputService {
   }
 
   public stop(): void {
+    this.neural.stop();
+    this.neuralActive = false;
+    this.detectionActive = true;
+    this.activeNeuralMidis.clear();
+    this.onsetLog = [];
+    this.fallbackReason = null;
+
     if (this.sourceNode) {
       try {
         this.sourceNode.disconnect();
@@ -209,16 +344,22 @@ class MicAudioInputService {
     this.analyser = null;
     this.timeDomainBuffer = null;
     this.active = false;
+    this.lastLevelAtMs = 0;
+    this.cachedLevel = 0;
     this.previousEnergies.clear();
     this.lastTriggerTimesMs.clear();
     this.freeTracker = createFreePlayTrackerState();
     this.lastLiveLevel = 0;
+    this.synthMuteUntilMs = 0;
   }
 
   public sampleCurrentRms(): number {
     if (!this.active || !this.analyser || !this.timeDomainBuffer) return 0;
     this.analyser.getFloatTimeDomainData(this.timeDomainBuffer);
-    return computeRms(this.timeDomainBuffer, Math.min(this.timeDomainBuffer.length, 2048));
+    return computeRms(
+      this.timeDomainBuffer,
+      Math.min(this.timeDomainBuffer.length, 2048)
+    );
   }
 
   public finalizeCalibration(
@@ -234,26 +375,67 @@ class MicAudioInputService {
     );
     this.calibration = profile;
     this.calibrated = true;
+    this.neural.setSensitivity(profile.sensitivity);
     saveCalibration(profile);
     return profile;
   }
 
   public pollTargetNotes(targetMidis: number[]): {
     triggeredMidis: number[];
+    /** When each triggered note was actually struck (performance.now ms). */
+    triggeredAtMs: Map<number, number>;
     liveLevel: number;
   } {
     if (!this.active || !this.analyser || !this.timeDomainBuffer) {
-      return { triggeredMidis: [], liveLevel: 0 };
+      return { triggeredMidis: [], triggeredAtMs: new Map(), liveLevel: 0 };
+    }
+
+    const nowMs = performance.now();
+    const peakRef = Math.max(0.05, this.calibration.pianoPeakRms);
+
+    if (this.isNeuralReady()) {
+      // 20 Hz level refresh: copying 8 KiB per animation frame just to move a
+      // VU meter was pure main-thread waste.
+      this.lastLiveLevel = Math.min(
+        1,
+        this.sampleLevelThrottled(nowMs) / peakRef
+      );
+
+      if (nowMs < this.synthMuteUntilMs) {
+        this.neural.drain();
+        this.onsetLog = [];
+        return {
+          triggeredMidis: [],
+          triggeredAtMs: new Map(),
+          liveLevel: this.lastLiveLevel,
+        };
+      }
+
+      const matched = this.matchNeuralTargets(targetMidis, nowMs);
+      const triggeredAtMs = new Map<number, number>();
+      for (const onset of matched) triggeredAtMs.set(onset.midi, onset.atMs);
+      return {
+        triggeredMidis: matched.map((onset) => onset.midi),
+        triggeredAtMs,
+        liveLevel: this.lastLiveLevel,
+      };
     }
 
     this.analyser.getFloatTimeDomainData(this.timeDomainBuffer);
-    const nowMs = performance.now();
+    const rms = computeRms(
+      this.timeDomainBuffer,
+      Math.min(this.timeDomainBuffer.length, 2048)
+    );
+    this.lastLiveLevel = Math.min(1, rms / peakRef);
 
     if (nowMs < this.synthMuteUntilMs) {
-      const rms = computeRms(this.timeDomainBuffer, 2048);
-      const peakRef = Math.max(0.05, this.calibration.pianoPeakRms);
-      this.lastLiveLevel = Math.min(1, rms / peakRef);
-      return { triggeredMidis: [], liveLevel: this.lastLiveLevel };
+      this.neural.drain();
+      this.onsetLog = [];
+      return {
+        triggeredMidis: [],
+        triggeredAtMs: new Map(),
+        liveLevel: this.lastLiveLevel,
+      };
     }
 
     const result = detectExpectedNotesFromAudio({
@@ -274,16 +456,17 @@ class MicAudioInputService {
       this.lastTriggerTimesMs.set(midi, nowMs);
     }
 
-    const peakRef = Math.max(0.05, this.calibration.pianoPeakRms);
     this.lastLiveLevel = Math.min(1, result.currentRms / peakRef);
     return {
       triggeredMidis: result.triggeredMidis,
+      triggeredAtMs: new Map(result.triggeredMidis.map((midi) => [midi, nowMs])),
       liveLevel: this.lastLiveLevel,
     };
   }
 
   /**
-   * Polyphonic Free-Play chromatic detection with onset + release tracking (~36 Hz cadence).
+   * Polyphonic Free-Play chromatic detection with onset + release tracking.
+   * Neural engine: ~86 frames/s. DSP fallback: ~38 Hz polling.
    */
   public pollFreePolyphonicNotes(): {
     onsets: number[];
@@ -297,6 +480,38 @@ class MicAudioInputService {
     }
 
     const nowMs = performance.now();
+
+    if (this.isNeuralReady()) {
+      const peakRef = Math.max(0.05, this.calibration.pianoPeakRms);
+      const rms = this.sampleLevelThrottled(nowMs);
+      this.lastLiveLevel = Math.min(1, rms / peakRef);
+
+      if (nowMs < this.synthMuteUntilMs) {
+        const releases = this.neural.reset();
+        this.activeNeuralMidis.clear();
+        this.onsetLog = [];
+        return {
+          onsets: [],
+          releases,
+          activeMidis: [],
+          liveLevel: this.lastLiveLevel,
+        };
+      }
+
+      const drained = this.neural.drain();
+      for (const event of drained.onsets) this.activeNeuralMidis.add(event.midi);
+      for (const event of drained.releases) {
+        this.activeNeuralMidis.delete(event.midi);
+      }
+
+      return {
+        onsets: drained.onsets.map((event) => event.midi),
+        releases: drained.releases.map((event) => event.midi),
+        activeMidis: Array.from(this.activeNeuralMidis).sort((a, b) => a - b),
+        liveLevel: this.lastLiveLevel,
+      };
+    }
+
     // ~26ms polling cadence keeps 8192 FFT light on tablet CPUs while staying < 30ms responsive
     if (nowMs - this.lastFreePollMs < 26) {
       return {
@@ -340,6 +555,94 @@ class MicAudioInputService {
       activeMidis: res.activeMidis,
       liveLevel: this.lastLiveLevel,
     };
+  }
+
+  // ---------------------------------------------------------------- internals --
+
+  /**
+   * Keeps the neural path honest: an engine that stopped after starting (mic
+   * unplugged, worklet crash) hands control back to the spectral DSP.
+   */
+  private isNeuralReady(): boolean {
+    if (!this.neuralActive) return false;
+    if (this.neural.isRunning()) return true;
+
+    this.neuralActive = false;
+    this.fallbackReason =
+      this.neural.getError() ?? 'Détecteur neuronal interrompu.';
+    this.neural.stop();
+    this.activeNeuralMidis.clear();
+    this.onsetLog = [];
+    this.previousEnergies.clear();
+    // The spectral fallback analyses 8192 samples again.
+    this.configureAnalyser(8192);
+    return false;
+  }
+
+  private configureAnalyser(fftSize: number): void {
+    if (!this.analyser) return;
+    if (this.analyser.fftSize !== fftSize) {
+      this.analyser.fftSize = fftSize;
+    }
+    if (!this.timeDomainBuffer || this.timeDomainBuffer.length !== fftSize) {
+      this.timeDomainBuffer = new Float32Array(new ArrayBuffer(fftSize * 4));
+    }
+  }
+
+  private sampleLevelThrottled(nowMs: number): number {
+    if (nowMs - this.lastLevelAtMs < 50) return this.cachedLevel;
+    this.lastLevelAtMs = nowMs;
+    this.cachedLevel = this.sampleCurrentRms();
+    return this.cachedLevel;
+  }
+
+  /**
+   * Matches recent neural onsets against the score notes that are currently
+   * acceptable. The onset log keeps a short history because the candidate set
+   * is recomputed on every animation frame, while onsets arrive at ~86 Hz.
+   */
+  private matchNeuralTargets(
+    targetMidis: number[],
+    nowMs: number
+  ): Array<{ midi: number; atMs: number }> {
+    const drained = this.neural.drain();
+
+    for (const event of drained.onsets) {
+      this.onsetLog.push({
+        id: this.nextOnsetId++,
+        midi: event.midi,
+        atMs: event.atMs,
+        prob: event.prob,
+        consumed: false,
+      });
+      this.activeNeuralMidis.add(event.midi);
+    }
+    for (const event of drained.releases) {
+      this.activeNeuralMidis.delete(event.midi);
+    }
+
+    const triggered: Array<{ midi: number; atMs: number }> = [];
+    if (targetMidis.length > 0) {
+      const targets = new Set(targetMidis);
+      for (const onset of this.onsetLog) {
+        if (onset.consumed || !targets.has(onset.midi)) continue;
+        if (onset.atMs < nowMs - TARGET_ONSET_WINDOW_MS) continue;
+        const lastTrigger = this.lastTriggerTimesMs.get(onset.midi) ?? -Infinity;
+        if (nowMs - lastTrigger < TARGET_COOLDOWN_MS) continue;
+        onset.consumed = true;
+        this.lastTriggerTimesMs.set(onset.midi, nowMs);
+        triggered.push({ midi: onset.midi, atMs: onset.atMs });
+      }
+    }
+
+    this.pruneOnsetLog(nowMs);
+    return triggered;
+  }
+
+  private pruneOnsetLog(nowMs: number): void {
+    if (this.onsetLog.length === 0) return;
+    const cutoff = nowMs - ONSET_LOG_TTL_MS;
+    this.onsetLog = this.onsetLog.filter((onset) => onset.atMs >= cutoff);
   }
 }
 

@@ -51,6 +51,22 @@ export default defineConfig(() => {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,mjs}'],
           runtimeCaching: [
             {
+              // Neural detector worklet, WASM kernels and model weights: cached
+              // on first use so cable-free detection also works offline.
+              urlPattern: /\/pitchplease\/.*\.(?:wasm|bin)$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'pitchplease-engine',
+                expiration: {
+                  maxEntries: 12,
+                  maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
               options: {
