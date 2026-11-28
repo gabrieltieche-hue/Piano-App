@@ -7,11 +7,14 @@ import {
   Plus,
   Scissors,
   Trash2,
+  Volume2,
   X,
 } from 'lucide-react';
+import { audioEngine } from '../services/audioEngine';
 import type { NoteEvent, Piece } from '../types/music';
 import {
   applySplitPointToNotes,
+  getBeatDurationSec,
   getMeasureDurationSec,
   recomputePieceMeasures,
 } from '../utils/practiceEngine';
@@ -25,6 +28,15 @@ interface NoteRetouchEditorProps {
   onClose: () => void;
 }
 
+const TIME_SIG_OPTIONS: { label: string; value: [number, number] }[] = [
+  { label: '4/4', value: [4, 4] },
+  { label: '3/4', value: [3, 4] },
+  { label: '2/4', value: [2, 4] },
+  { label: '3/8', value: [3, 8] },
+  { label: '6/8', value: [6, 8] },
+  { label: '2/2', value: [2, 2] },
+];
+
 export const NoteRetouchEditor: React.FC<NoteRetouchEditorProps> = ({
   piece,
   rightHandColor,
@@ -37,19 +49,29 @@ export const NoteRetouchEditor: React.FC<NoteRetouchEditorProps> = ({
     piece.notes[0]?.id ?? null
   );
   const [splitPoint, setSplitPoint] = useState<number>(piece.splitPoint || 60);
+  const [bpm, setBpm] = useState<number>(piece.bpm || 92);
+  const [timeSignature, setTimeSignature] = useState<[number, number]>(
+    piece.timeSignature || [4, 4]
+  );
   const [addMode, setAddMode] = useState(false);
   const [addHand, setAddHand] = useState<'right' | 'left'>('right');
   const [title, setTitle] = useState(piece.title);
+
+  const previewNoteAudio = (midi: number) => {
+    audioEngine.unlock();
+    audioEngine.playNote(`editor-${midi}`, midi, 92, 0.85, 0.55);
+  };
 
   const selectedNote = useMemo(
     () => notes.find((n) => n.id === selectedId) ?? null,
     [notes, selectedId]
   );
 
-  const measureDur = getMeasureDurationSec(piece.bpm, piece.timeSignature);
-  const totalSec = Math.max(measureDur * 2, piece.duration + measureDur);
+  const measureDur = getMeasureDurationSec(bpm, timeSignature);
+  const beatDur = getBeatDurationSec(bpm, timeSignature);
+  const maxNoteEnd = notes.reduce((acc, n) => Math.max(acc, n.time + n.duration), 0);
+  const totalSec = Math.max(measureDur * 2, maxNoteEnd + measureDur);
 
-  // Pitch window for editor piano-roll (covers notes + generous padding)
   const { minMidi, maxMidi } = useMemo(() => {
     if (notes.length === 0) return { minMidi: 48, maxMidi: 76 };
     let lo = 108;
@@ -89,18 +111,28 @@ export const NoteRetouchEditor: React.FC<NoteRetouchEditorProps> = ({
 
   const handleShiftPitch = (deltaSemitones: number) => {
     if (!selectedNote) return;
+    const nextMidi = Math.max(21, Math.min(108, selectedNote.midi + deltaSemitones));
     updateNote(selectedNote.id, (n) => ({
       ...n,
-      midi: Math.max(21, Math.min(108, n.midi + deltaSemitones)),
+      midi: nextMidi,
     }));
+    previewNoteAudio(nextMidi);
   };
 
   const handleShiftTime = (deltaBeats: number) => {
     if (!selectedNote) return;
-    const stepSec = (60 / Math.max(20, piece.bpm)) * deltaBeats;
+    const stepSec = beatDur * deltaBeats;
     updateNote(selectedNote.id, (n) => ({
       ...n,
       time: Math.max(0, n.time + stepSec),
+    }));
+  };
+
+  const handleSetDurationBeats = (beats: number) => {
+    if (!selectedNote) return;
+    updateNote(selectedNote.id, (n) => ({
+      ...n,
+      duration: Math.max(0.08, beatDur * beats * 0.95),
     }));
   };
 
@@ -121,9 +153,8 @@ export const NoteRetouchEditor: React.FC<NoteRetouchEditorProps> = ({
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
 
-    const quarterSec = 60 / Math.max(20, piece.bpm);
     const rawTime = Math.max(0, x / pxPerSec);
-    const snappedTime = Math.round((rawTime / quarterSec) * 2) * (quarterSec / 2);
+    const snappedTime = Math.round((rawTime / beatDur) * 2) * (beatDur / 2);
 
     const rowIdx = Math.min(
       midiRows.length - 1,
@@ -135,7 +166,7 @@ export const NoteRetouchEditor: React.FC<NoteRetouchEditorProps> = ({
       id: `edit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       midi,
       time: snappedTime,
-      duration: quarterSec * 0.9,
+      duration: beatDur * 0.9,
       velocity: 88,
       hand: addHand,
       measure: 1,
@@ -143,14 +174,18 @@ export const NoteRetouchEditor: React.FC<NoteRetouchEditorProps> = ({
     setNotes((prev) => [...prev, newNote]);
     setSelectedId(newNote.id);
     setAddMode(false);
+    previewNoteAudio(midi);
   };
 
   const handleSave = () => {
-    const computed = recomputePieceMeasures(notes, piece.bpm, piece.timeSignature);
+    const safeBpm = Math.max(25, Math.min(240, bpm || 92));
+    const computed = recomputePieceMeasures(notes, safeBpm, timeSignature);
     const hasFingerings = computed.notes.some((n) => n.fingering !== undefined);
     onSavePiece({
       ...piece,
       title: title.trim() || piece.title,
+      bpm: safeBpm,
+      timeSignature,
       updatedAt: Date.now(),
       splitPoint,
       totalMeasures: computed.totalMeasures,
@@ -171,7 +206,7 @@ export const NoteRetouchEditor: React.FC<NoteRetouchEditorProps> = ({
       <div className="w-full max-w-6xl h-[92vh] rounded-2xl liquid-glass-elevated flex flex-col overflow-hidden shadow-2xl">
         {/* Header */}
         <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between gap-3 flex-wrap shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-3 flex-wrap min-w-0">
             <h2 className="text-base font-semibold text-white whitespace-nowrap">
               Mini-éditeur tactile
             </h2>
@@ -180,8 +215,38 @@ export const NoteRetouchEditor: React.FC<NoteRetouchEditorProps> = ({
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               aria-label="Titre du morceau"
-              className="px-3 py-1.5 rounded-lg bg-white/5 border border-white/10 text-xs font-medium text-white w-48 sm:w-64 focus:outline-none focus:border-sky-400"
+              className="px-3 py-1.5 rounded-lg bg-white/5 border border-white/10 text-xs font-medium text-white w-44 sm:w-56 focus:outline-none focus:border-sky-400"
             />
+            <label className="flex items-center gap-1.5 text-xs text-slate-300">
+              <span>BPM</span>
+              <input
+                type="number"
+                min={25}
+                max={240}
+                value={bpm}
+                onChange={(e) => setBpm(Number(e.target.value) || 92)}
+                aria-label="Tempo BPM du morceau"
+                className="w-16 px-2 py-1 rounded-lg bg-white/5 border border-white/10 text-xs font-mono-tabular text-white focus:outline-none focus:border-sky-400"
+              />
+            </label>
+            <label className="flex items-center gap-1.5 text-xs text-slate-300">
+              <span>Mesure</span>
+              <select
+                value={`${timeSignature[0]}/${timeSignature[1]}`}
+                onChange={(e) => {
+                  const found = TIME_SIG_OPTIONS.find((o) => o.label === e.target.value);
+                  if (found) setTimeSignature(found.value);
+                }}
+                aria-label="Signature rythmique"
+                className="px-2 py-1 rounded-lg bg-[#0D1322] border border-white/15 text-xs font-mono-tabular text-white focus:outline-none focus:border-sky-400"
+              >
+                {TIME_SIG_OPTIONS.map((opt) => (
+                  <option key={opt.label} value={opt.label}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -204,14 +269,20 @@ export const NoteRetouchEditor: React.FC<NoteRetouchEditorProps> = ({
           </div>
         </div>
 
-        {/* Touch Action Toolbar for selected note & split point */}
+        {/* Touch Action Toolbar */}
         <div className="px-4 py-2.5 bg-white/[0.03] border-b border-white/10 flex items-center justify-between gap-3 flex-wrap shrink-0">
           <div className="flex items-center gap-2 flex-wrap">
             {selectedNote ? (
               <>
-                <span className="text-xs font-semibold text-white font-mono-tabular px-2">
+                <button
+                  type="button"
+                  onClick={() => previewNoteAudio(selectedNote.midi)}
+                  className="px-2.5 py-1.5 min-h-[36px] rounded-lg bg-sky-500/20 border border-sky-400/30 text-xs font-semibold text-sky-200 font-mono-tabular flex items-center gap-1.5"
+                  title="Écouter cette note"
+                >
+                  <Volume2 className="w-3.5 h-3.5" />
                   {midiToSolfege(selectedNote.midi)} · M{selectedNote.measure}
-                </span>
+                </button>
 
                 <button
                   type="button"
@@ -219,46 +290,59 @@ export const NoteRetouchEditor: React.FC<NoteRetouchEditorProps> = ({
                   className="px-3 py-1.5 min-h-[36px] rounded-lg bg-white/10 hover:bg-white/15 text-xs font-semibold text-white flex items-center gap-1.5"
                 >
                   <HandIcon className="w-3.5 h-3.5 text-sky-300" />
-                  {selectedNote.hand === 'right'
-                    ? 'Basculer → Main Gauche'
-                    : 'Basculer → Main Droite'}
+                  {selectedNote.hand === 'right' ? '→ MG' : '→ MD'}
                 </button>
 
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
                     onClick={() => handleShiftPitch(1)}
-                    className="px-2.5 py-1.5 min-h-[36px] rounded-lg bg-white/5 border border-white/10 text-xs font-medium text-slate-200 hover:bg-white/10 flex items-center gap-1"
-                    title="Monter d'un demi-ton"
+                    className="px-2 py-1.5 min-h-[36px] rounded-lg bg-white/5 border border-white/10 text-xs font-medium text-slate-200 hover:bg-white/10 flex items-center gap-0.5"
                   >
                     <ArrowUp className="w-3.5 h-3.5" />
-                    +½ ton
+                    ½
                   </button>
                   <button
                     type="button"
                     onClick={() => handleShiftPitch(-1)}
-                    className="px-2.5 py-1.5 min-h-[36px] rounded-lg bg-white/5 border border-white/10 text-xs font-medium text-slate-200 hover:bg-white/10 flex items-center gap-1"
-                    title="Descendre d'un demi-ton"
+                    className="px-2 py-1.5 min-h-[36px] rounded-lg bg-white/5 border border-white/10 text-xs font-medium text-slate-200 hover:bg-white/10 flex items-center gap-0.5"
                   >
                     <ArrowDown className="w-3.5 h-3.5" />
-                    -½ ton
+                    ½
                   </button>
                   <button
                     type="button"
                     onClick={() => handleShiftPitch(2)}
-                    className="px-2.5 py-1.5 min-h-[36px] rounded-lg bg-white/5 border border-white/10 text-xs font-medium text-slate-200 hover:bg-white/10"
-                    title="Monter d'une ligne/ton"
+                    className="px-2 py-1.5 min-h-[36px] rounded-lg bg-white/5 border border-white/10 text-xs font-medium text-slate-200 hover:bg-white/10"
                   >
                     +1 ligne
                   </button>
                   <button
                     type="button"
                     onClick={() => handleShiftPitch(-2)}
-                    className="px-2.5 py-1.5 min-h-[36px] rounded-lg bg-white/5 border border-white/10 text-xs font-medium text-slate-200 hover:bg-white/10"
-                    title="Descendre d'une ligne/ton"
+                    className="px-2 py-1.5 min-h-[36px] rounded-lg bg-white/5 border border-white/10 text-xs font-medium text-slate-200 hover:bg-white/10"
                   >
                     -1 ligne
                   </button>
+                </div>
+
+                {/* Duration selector */}
+                <div className="flex items-center gap-1 bg-white/[0.04] rounded-lg p-0.5 border border-white/10">
+                  {[
+                    { label: 'Croche', beats: 0.5 },
+                    { label: 'Noire', beats: 1 },
+                    { label: 'Blanche', beats: 2 },
+                    { label: 'Ronde', beats: 4 },
+                  ].map((d) => (
+                    <button
+                      key={d.label}
+                      type="button"
+                      onClick={() => handleSetDurationBeats(d.beats)}
+                      className="px-2 py-1 rounded-md text-[11px] font-medium text-slate-200 hover:bg-white/15"
+                    >
+                      {d.label}
+                    </button>
+                  ))}
                 </div>
 
                 <div className="flex items-center gap-1">
@@ -267,29 +351,29 @@ export const NoteRetouchEditor: React.FC<NoteRetouchEditorProps> = ({
                     onClick={() => handleShiftTime(-0.5)}
                     className="px-2 py-1.5 min-h-[36px] rounded-lg bg-white/5 border border-white/10 text-xs text-slate-300 hover:bg-white/10"
                   >
-                    ← ½ temps
+                    ← ½t
                   </button>
                   <button
                     type="button"
                     onClick={() => handleShiftTime(0.5)}
                     className="px-2 py-1.5 min-h-[36px] rounded-lg bg-white/5 border border-white/10 text-xs text-slate-300 hover:bg-white/10"
                   >
-                    ½ temps →
+                    ½t →
                   </button>
                 </div>
 
                 <button
                   type="button"
                   onClick={handleDeleteSelected}
-                  className="px-3 py-1.5 min-h-[36px] rounded-lg bg-rose-500/20 border border-rose-400/35 text-xs font-semibold text-rose-200 hover:bg-rose-500/30 flex items-center gap-1"
+                  className="px-2.5 py-1.5 min-h-[36px] rounded-lg bg-rose-500/20 border border-rose-400/35 text-xs font-semibold text-rose-200 hover:bg-rose-500/30 flex items-center gap-1"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  Supprimer
+                  Suppr.
                 </button>
               </>
             ) : (
               <span className="text-xs text-slate-400">
-                Touchez une note sur la grille pour modifier sa main, sa hauteur ou la supprimer.
+                Touchez une note pour l’écouter, changer sa durée, sa main ou sa hauteur.
               </span>
             )}
           </div>
@@ -351,7 +435,6 @@ export const NoteRetouchEditor: React.FC<NoteRetouchEditorProps> = ({
 
         {/* Piano-roll grid */}
         <div className="flex-1 overflow-auto dark-scroll relative flex bg-[#050811]">
-          {/* Sticky left pitch labels */}
           <div className="sticky left-0 z-20 w-14 shrink-0 bg-[#080D1B] border-r border-white/10">
             {midiRows.map((m) => (
               <div
@@ -370,13 +453,11 @@ export const NoteRetouchEditor: React.FC<NoteRetouchEditorProps> = ({
             ))}
           </div>
 
-          {/* Note canvas grid */}
           <div
             onClick={handleGridClick}
             style={{ width: gridWidth, height: gridHeight }}
             className={`relative shrink-0 ${addMode ? 'cursor-crosshair' : ''}`}
           >
-            {/* Row lines */}
             {midiRows.map((m, idx) => (
               <div
                 key={m}
@@ -389,7 +470,6 @@ export const NoteRetouchEditor: React.FC<NoteRetouchEditorProps> = ({
               />
             ))}
 
-            {/* Measure vertical dividers */}
             {Array.from({ length: Math.ceil(totalSec / measureDur) }, (_, i) => (
               <div
                 key={i}
@@ -402,7 +482,6 @@ export const NoteRetouchEditor: React.FC<NoteRetouchEditorProps> = ({
               </div>
             ))}
 
-            {/* Notes */}
             {notes.map((n) => {
               const rowIdx = maxMidi - n.midi;
               if (rowIdx < 0 || rowIdx >= midiRows.length) return null;
@@ -417,6 +496,7 @@ export const NoteRetouchEditor: React.FC<NoteRetouchEditorProps> = ({
                     e.stopPropagation();
                     setSelectedId(n.id);
                     setAddMode(false);
+                    previewNoteAudio(n.midi);
                   }}
                   style={{
                     left: n.time * pxPerSec,

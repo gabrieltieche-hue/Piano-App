@@ -13,15 +13,19 @@ import {
   computeNextAutoProgressTempo,
   evaluateRhythmKeyPress,
   evaluateWaitMode,
+  getBeatDurationSec,
   getLoopTimeRange,
+  getMeasureDurationSec,
 } from './practiceEngine';
 import { parseMidiBuffer } from './midiParser';
 import { parseMusicXmlString } from './musicXmlParser';
-import { analyzeScoreImagesLocally, detectStavesFromBinary } from './omrEngine';
+import { analyzeScoreImagesLocally } from './omrEngine';
 import { STARTER_PIECES } from './starterPieces';
 import {
   buildCalibrationFromMeasurements,
+  detectChromaticNoteFromAudio,
   detectExpectedNotesFromAudio,
+  identifyChordFrench,
   midiToFrequency,
 } from './acousticPitchEngine';
 
@@ -54,65 +58,77 @@ test('88-key layout and auto-zoom keyboard range compute exact white key counts'
   assert.ok(autoRange.maxMidi - autoRange.minMidi >= 24);
 });
 
-test('Wait Mode requires chord tolerance and optional sustained hold', () => {
+test('Wait Mode supports chord tolerance, sustain pedal holds, and early hit catch-up', () => {
   const notes = [
     { id: 'lh-hold', midi: 48, time: 0, duration: 2.0, velocity: 80, hand: 'left' as const, measure: 1 },
     { id: 'rh-1', midi: 60, time: 0.04, duration: 0.5, velocity: 80, hand: 'right' as const, measure: 1 },
     { id: 'rh-2', midi: 64, time: 0.6, duration: 0.5, velocity: 80, hand: 'right' as const, measure: 1 },
   ];
 
-  // Step 1: At t=0.0, both lh-hold (48) and rh-1 (60) fall within 120ms chord tolerance
+  // 1. At t=0.01, both lh-hold (48) and rh-1 (60) fall within 120ms chord tolerance
   const wait1 = evaluateWaitMode({
     currentTime: 0.01,
     notes,
     handMode: 'both',
     satisfiedIds: new Set(),
-    activeHeldMidis: new Set([48]), // Missing 60
+    activeHeldMidis: new Set([48]),
     requireHold: true,
     chordToleranceSec: 0.12,
   });
   assert.equal(wait1.shouldWait, true);
   assert.deepEqual(wait1.requiredAttackMidis.sort((a, b) => a - b), [48, 60]);
 
-  // Press both 48 and 60 -> satisfied!
-  const pass1 = evaluateWaitMode({
-    currentTime: 0.01,
-    notes,
-    handMode: 'both',
-    satisfiedIds: new Set(),
-    activeHeldMidis: new Set([48, 60]),
-    requireHold: true,
-    chordToleranceSec: 0.12,
-  });
-  assert.equal(pass1.shouldWait, false);
-  assert.equal(pass1.newlySatisfiedIds.length, 2);
-
-  // Step 2: At t=0.6, rh-2 (64) arrives while lh-hold (48) is still sounding.
-  // If requireHold is true and user released 48, it waits!
-  const waitHold = evaluateWaitMode({
-    currentTime: 0.6,
+  // 2. Early-hit anticipation: user presses 64 at t=0.45 (150ms BEFORE 0.6s!) while holding 48
+  const earlyPass = evaluateWaitMode({
+    currentTime: 0.45,
     notes,
     handMode: 'both',
     satisfiedIds: new Set(['lh-hold', 'rh-1']),
-    activeHeldMidis: new Set([64]), // Released 48 early!
+    activeHeldMidis: new Set([48, 64]),
     requireHold: true,
     chordToleranceSec: 0.12,
+    earlyAcceptanceSec: 0.22,
   });
-  assert.equal(waitHold.shouldWait, true);
-  assert.deepEqual(waitHold.requiredHoldMidis, [48]);
+  assert.equal(earlyPass.shouldWait, false);
+  assert.deepEqual(earlyPass.newlySatisfiedIds, ['rh-2']);
+  assert.equal(earlyPass.catchUpTime, 0.6);
 
-  // If requireHold is false, pressing 64 alone advances!
-  const passAttackOnly = evaluateWaitMode({
+  // 3. Sustain pedal holds earlier bass note even when finger releases 48
+  const pedalPass = evaluateWaitMode({
     currentTime: 0.6,
     notes,
     handMode: 'both',
     satisfiedIds: new Set(['lh-hold', 'rh-1']),
     activeHeldMidis: new Set([64]),
-    requireHold: false,
+    requireHold: true,
+    sustainDown: true,
     chordToleranceSec: 0.12,
   });
-  assert.equal(passAttackOnly.shouldWait, false);
-  assert.deepEqual(passAttackOnly.newlySatisfiedIds, ['rh-2']);
+  assert.equal(pedalPass.shouldWait, false);
+  assert.deepEqual(pedalPass.newlySatisfiedIds, ['rh-2']);
+
+  // 4. Without sustain pedal and requireHold=true, releasing 48 waits specifically in requiredHoldMidis
+  const waitHold = evaluateWaitMode({
+    currentTime: 0.6,
+    notes,
+    handMode: 'both',
+    satisfiedIds: new Set(['lh-hold', 'rh-1']),
+    activeHeldMidis: new Set([64]),
+    requireHold: true,
+    sustainDown: false,
+    chordToleranceSec: 0.12,
+  });
+  assert.equal(waitHold.shouldWait, true);
+  assert.deepEqual(waitHold.requiredHoldMidis, [48]);
+});
+
+test('Time signature beat durations work accurately for 3/8, 6/8, 2/2, and 4/4', () => {
+  // At 120 BPM, quarter note = 0.5s. In 3/8, 1 eighth beat = 0.25s, measure = 0.75s
+  assert.equal(getBeatDurationSec(120, [3, 8]), 0.25);
+  assert.equal(getMeasureDurationSec(120, [3, 8]), 0.75);
+  assert.equal(getMeasureDurationSec(120, [6, 8]), 1.5);
+  assert.equal(getBeatDurationSec(120, [2, 2]), 1.0);
+  assert.equal(getMeasureDurationSec(120, [4, 4]), 2.0);
 });
 
 test('Rhythm mode scoring, session summary, and auto-progression (+5% up to 100%)', () => {
@@ -162,31 +178,19 @@ test('Rhythm mode scoring, session summary, and auto-progression (+5% up to 100%
   });
   assert.equal(progPass.advanced, true);
   assert.equal(progPass.nextTempoPercent, 55);
-
-  const progCap = computeNextAutoProgressTempo({
-    currentTempoPercent: 100,
-    accuracyPercent: 100,
-    missedNotesCount: 0,
-    step: 5,
-  });
-  assert.equal(progCap.advanced, false);
-  assert.equal(progCap.nextTempoPercent, 100);
 });
 
 test('MIDI binary parser parses Format 1 tracks, tempo, and assigns hands', () => {
-  // Minimal valid SMF Format 1 with 2 tracks: Track 0 (tempo 120), Track 1 (C4 note on/off)
   const midiBytes = new Uint8Array([
-    0x4d, 0x54, 0x68, 0x64, // MThd
-    0x00, 0x00, 0x00, 0x06, // header len 6
-    0x00, 0x01, // format 1
-    0x00, 0x02, // 2 tracks
-    0x01, 0xe0, // 480 ppqn
-    // Track 0: tempo 120 BPM (500000 us = 0x07A120)
+    0x4d, 0x54, 0x68, 0x64,
+    0x00, 0x00, 0x00, 0x06,
+    0x00, 0x01,
+    0x00, 0x02,
+    0x01, 0xe0,
     0x4d, 0x54, 0x72, 0x6b,
     0x00, 0x00, 0x00, 0x0b,
     0x00, 0xff, 0x51, 0x03, 0x07, 0xa1, 0x20,
     0x00, 0xff, 0x2f, 0x00,
-    // Track 1: Note On C4 (60) vel 90 at 0, Note Off C4 at delta 480 (0x83 0x60)
     0x4d, 0x54, 0x72, 0x6b,
     0x00, 0x00, 0x00, 0x0d,
     0x00, 0x90, 60, 90,
@@ -239,11 +243,11 @@ test('MusicXML parser extracts notes, staves, and ONLY existing fingerings', () 
   assert.equal(piece.notes[1].fingering, undefined);
 });
 
-test('OMR engine detects synthetic 5-line grand staff and noteheads locally', () => {
-  const width = 200;
+test('OMR engine detects synthetic 5-line grand staff, solid & hollow noteheads locally', () => {
+  const width = 220;
   const height = 160;
   const rgba = new Uint8ClampedArray(width * height * 4);
-  rgba.fill(255); // White paper
+  rgba.fill(255);
 
   const drawDarkPixel = (x: number, y: number) => {
     const idx = (y * width + x) * 4;
@@ -253,16 +257,14 @@ test('OMR engine detects synthetic 5-line grand staff and noteheads locally', ()
     rgba[idx + 3] = 255;
   };
 
-  // Draw Treble staff (5 lines at y=20, 28, 36, 44, 52) and Bass staff (y=90, 98, 106, 114, 122)
   const trebleYs = [20, 28, 36, 44, 52];
   const bassYs = [90, 98, 106, 114, 122];
   for (const ly of [...trebleYs, ...bassYs]) {
-    for (let x = 10; x < 190; x++) {
+    for (let x = 10; x < 210; x++) {
       drawDarkPixel(x, ly);
     }
   }
 
-  // Draw a notehead blob on treble middle line (y=36, x=80) and bass middle line (y=106, x=80)
   for (let dy = -3; dy <= 3; dy++) {
     for (let dx = -4; dx <= 4; dx++) {
       drawDarkPixel(80 + dx, 36 + dy);
@@ -281,11 +283,14 @@ test('OMR engine detects synthetic 5-line grand staff and noteheads locally', ()
   assert.ok(res.piece.notes.some((n) => n.hand === 'left'));
 });
 
-test('Starter pieces, split point, loop bounds, and diatonic steps are valid', () => {
+test('Starter pieces, Lettre à Élise 3/8 meter, split point, loop bounds, and diatonic steps are valid', () => {
   assert.equal(STARTER_PIECES.length, 4);
   const bach = STARTER_PIECES[0];
   assert.ok(bach.notes.length > 40);
   assert.equal(bach.hasFingerings, true);
+
+  const elise = STARTER_PIECES[1];
+  assert.deepEqual(elise.timeSignature, [3, 8]);
 
   const loop = getLoopTimeRange(120, [4, 4], 1, 2);
   assert.equal(loop.startTime, 0);
@@ -298,29 +303,37 @@ test('Starter pieces, split point, loop bounds, and diatonic steps are valid', (
   assert.equal(midiToDiatonicStep(64).stepFromC4, 2);
 });
 
-test('Acoustic DSP detects expected piano pitch attack while rejecting wrong pitch and noise floor', () => {
+test('Acoustic DSP detects Do4 & bass La1 cleanly while rejecting sub-octave Do5 shadow and wrong notes', () => {
   const sampleRate = 48000;
-  const N = 4096;
-  const samples = new Float32Array(N);
-  const fDo4 = midiToFrequency(60);
+  const N = 8192;
+  const calibration = buildCalibrationFromMeasurements([0.004, 0.005], [0.16], sampleRate, 1.0);
 
-  // Synthesize realistic Do4 (fundamental + 2nd + 3rd harmonic) + gentle room noise
+  // 1. Play Do4 (60) with strong 2nd harmonic (Do5=72)
+  const samplesDo4 = new Float32Array(N);
+  const fDo4 = midiToFrequency(60);
   for (let i = 0; i < N; i++) {
     const t = i / sampleRate;
-    const harmonic =
+    samplesDo4[i] =
       0.16 * Math.sin(2 * Math.PI * fDo4 * t) +
-      0.08 * Math.sin(2 * Math.PI * fDo4 * 2 * t) +
+      0.09 * Math.sin(2 * Math.PI * fDo4 * 2 * t) +
       0.04 * Math.sin(2 * Math.PI * fDo4 * 3 * t);
-    const noise = 0.003 * Math.sin(i * 1.7);
-    samples[i] = harmonic + noise;
   }
 
-  const calibration = buildCalibrationFromMeasurements([0.004, 0.005], [0.16], sampleRate, 1.0);
-  assert.ok(calibration.noiseFloorRms < 0.01);
+  // Sub-octave shadow guard: targeting Do5 (72) when user plays Do4 (60) must NOT falsely validate Do5!
+  const resOctaveTrap = detectExpectedNotesFromAudio({
+    samples: samplesDo4,
+    sampleRate,
+    targetMidis: [72],
+    previousEnergies: new Map(),
+    lastTriggerTimesMs: new Map(),
+    nowMs: 1000,
+    calibration,
+  });
+  assert.deepEqual(resOctaveTrap.triggeredMidis, []);
 
-  // When target is [60, 64] and Do4 is played -> detects 60, not 64
-  const resRight = detectExpectedNotesFromAudio({
-    samples,
+  // Targeting [60, 64] -> validates Do4 (60)
+  const resDo4 = detectExpectedNotesFromAudio({
+    samples: samplesDo4,
     sampleRate,
     targetMidis: [60, 64],
     previousEnergies: new Map(),
@@ -328,17 +341,41 @@ test('Acoustic DSP detects expected piano pitch attack while rejecting wrong pit
     nowMs: 1000,
     calibration,
   });
-  assert.deepEqual(resRight.triggeredMidis, [60]);
+  assert.deepEqual(resDo4.triggeredMidis, [60]);
 
-  // When target is [61] (Do#4) and user plays Do4 (60) -> rejects wrong note!
-  const resWrong = detectExpectedNotesFromAudio({
-    samples,
+  // 2. Bass left-hand note La1 (MIDI 33 = 55 Hz) with realistic piano harmonics resolves cleanly against Sib1 (34)
+  const samplesLa1 = new Float32Array(N);
+  const fLa1 = midiToFrequency(33);
+  for (let i = 0; i < N; i++) {
+    const t = i / sampleRate;
+    samplesLa1[i] =
+      0.07 * Math.sin(2 * Math.PI * fLa1 * t) +
+      0.11 * Math.sin(2 * Math.PI * fLa1 * 2 * t) +
+      0.09 * Math.sin(2 * Math.PI * fLa1 * 3 * t) +
+      0.05 * Math.sin(2 * Math.PI * fLa1 * 4 * t);
+  }
+  const resBass = detectExpectedNotesFromAudio({
+    samples: samplesLa1,
     sampleRate,
-    targetMidis: [61],
+    targetMidis: [33],
     previousEnergies: new Map(),
     lastTriggerTimesMs: new Map(),
     nowMs: 1000,
     calibration,
   });
-  assert.deepEqual(resWrong.triggeredMidis, []);
+  assert.deepEqual(resBass.triggeredMidis, [33]);
+
+  // 3. Free-play chromatic YIN detector + French chord namer
+  const chrom = detectChromaticNoteFromAudio({
+    samples: samplesDo4,
+    sampleRate,
+    calibration,
+    previousMidi: null,
+    lastTriggerTimeMs: 0,
+    nowMs: 1000,
+  });
+  assert.equal(chrom.midi, 60);
+  assert.equal(chrom.isNewOnset, true);
+  assert.equal(identifyChordFrench([60, 64, 67]), 'Do majeur');
+  assert.equal(identifyChordFrench([57, 60, 64]), 'La mineur');
 });

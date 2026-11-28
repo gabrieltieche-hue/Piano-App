@@ -5,9 +5,8 @@ interface ActiveVoice {
 
 /**
  * Warm, polyphonic Concert Grand Piano synthesizer built on Web Audio API.
- * Uses calibrated Fourier PeriodicWave string partials, subtle unison chorus detune,
- * felt-hammer attack transient, velocity-scaled dynamic lowpass brightness,
- * 88-key stereo panning, algorithmic hall reverb impulse, and master compression.
+ * Supports shared AudioContext for mic coexistence and sample-accurate future
+ * scheduling (`delaySec`) to compensate Android speaker hardware latency.
  */
 class PianoAudioEngine {
   private ctx: AudioContext | null = null;
@@ -19,7 +18,7 @@ class PianoAudioEngine {
   private activeVoices = new Map<string, ActiveVoice>();
   private sustainDown = false;
 
-  private ensureContext(): AudioContext | null {
+  public ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
     if (!this.ctx) {
       const AudioCtx =
@@ -31,7 +30,6 @@ class PianoAudioEngine {
       const ctx = new AudioCtx();
       this.ctx = ctx;
 
-      // Master compressor prevents polyphonic clipping on big chords
       const comp = ctx.createDynamicsCompressor();
       comp.threshold.value = -14;
       comp.knee.value = 18;
@@ -48,7 +46,6 @@ class PianoAudioEngine {
       const wet = ctx.createGain();
       wet.gain.value = 0.22;
 
-      // Synthesize a warm, natural wood-hall stereo impulse response (~1.35s)
       const convolver = ctx.createConvolver();
       convolver.buffer = this.createHallImpulse(ctx, 1.35, 3.2);
 
@@ -67,22 +64,20 @@ class PianoAudioEngine {
       this.dryGain = dry;
       this.wetGain = wet;
 
-      // Custom warm piano string PeriodicWave (eliminates harsh triangle/square buzz)
       const real = new Float32Array([0, 0, 0, 0, 0, 0, 0, 0, 0]);
       const imag = new Float32Array([
-        0,     // DC
-        1.0,   // Fundamental
-        0.52,  // 2nd partial (octave warmth)
-        0.24,  // 3rd partial
-        0.13,  // 4th partial
-        0.07,  // 5th partial
-        0.035, // 6th partial
-        0.015, // 7th partial
-        0.008, // 8th partial
+        0,
+        1.0,
+        0.52,
+        0.24,
+        0.13,
+        0.07,
+        0.035,
+        0.015,
+        0.008,
       ]);
       this.pianoWave = ctx.createPeriodicWave(real, imag, { disableNormalization: false });
 
-      // Short felt-hammer micro-impulse noise buffer (35ms)
       const noiseLen = Math.floor(ctx.sampleRate * 0.035);
       const nb = ctx.createBuffer(1, noiseLen, ctx.sampleRate);
       const ch = nb.getChannelData(0);
@@ -96,6 +91,14 @@ class PianoAudioEngine {
     if (this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
     }
+    return this.ctx;
+  }
+
+  public getSharedContext(): AudioContext | null {
+    return this.ensureContext();
+  }
+
+  public getContext(): AudioContext | null {
     return this.ctx;
   }
 
@@ -113,7 +116,6 @@ class PianoAudioEngine {
         const t = i / length;
         const env = Math.pow(1 - t, decay);
         const white = (Math.random() * 2 - 1) * env;
-        // One-pole lowpass smoothing for warm room reflections
         lp = lp * 0.72 + white * 0.28;
         data[i] = lp;
       }
@@ -142,7 +144,8 @@ class PianoAudioEngine {
     midi: number,
     velocity = 85,
     volumeMultiplier = 1.0,
-    autoStopSec?: number
+    autoStopSec?: number,
+    delaySec = 0
   ): void {
     const ctx = this.ensureContext();
     if (!ctx || !this.dryGain || !this.wetGain || !this.pianoWave) return;
@@ -153,29 +156,24 @@ class PianoAudioEngine {
       this.activeVoices.delete(keyId);
     }
 
-    const now = ctx.currentTime;
+    const startTime = ctx.currentTime + Math.max(0, delaySec);
     const freq = 440 * Math.pow(2, (midi - 69) / 12);
     const velNorm = Math.max(0.08, Math.min(1, velocity / 127));
 
-    // Perceived loudness curve: boost bass slightly, tame shrill upper treble
     const registerBalance =
       midi < 48 ? 1.12 : midi > 84 ? 0.78 : 1.0;
     const peakGain = velNorm * 0.26 * volumeMultiplier * registerBalance;
-
-    // Pitch-dependent natural string sustain (bass rings longer, high treble shorter)
     const decayTime = Math.max(1.2, 4.8 - ((midi - 21) / 87) * 3.1);
 
     const voiceGain = ctx.createGain();
-    voiceGain.gain.setValueAtTime(0.0001, now);
-    // Fast felt-hammer onset (6ms) -> warm bloom -> natural exponential string decay
-    voiceGain.gain.linearRampToValueAtTime(peakGain, now + 0.006);
+    voiceGain.gain.setValueAtTime(0.0001, startTime);
+    voiceGain.gain.linearRampToValueAtTime(peakGain, startTime + 0.006);
     voiceGain.gain.exponentialRampToValueAtTime(
       Math.max(0.0001, peakGain * 0.42),
-      now + 0.18
+      startTime + 0.18
     );
-    voiceGain.gain.exponentialRampToValueAtTime(0.0001, now + decayTime);
+    voiceGain.gain.exponentialRampToValueAtTime(0.0001, startTime + decayTime);
 
-    // Dynamic velocity-controlled lowpass filter (bright attack settling into warm body)
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
     filter.Q.value = 0.7;
@@ -184,31 +182,28 @@ class PianoAudioEngine {
       Math.max(900, freq * (3.2 + velNorm * 5.2))
     );
     const sustainCutoff = Math.min(4200, Math.max(320, freq * 2.1));
-    filter.frequency.setValueAtTime(startCutoff, now);
+    filter.frequency.setValueAtTime(startCutoff, startTime);
     filter.frequency.exponentialRampToValueAtTime(
       sustainCutoff,
-      now + Math.min(1.4, decayTime * 0.45)
+      startTime + Math.min(1.4, decayTime * 0.45)
     );
 
-    // Stereo panorama across keyboard (A0 left -> C8 right)
     const pan = ctx.createStereoPanner();
     pan.pan.value = Math.max(-0.48, Math.min(0.48, ((midi - 64) / 44) * 0.48));
 
-    // Dual slightly detuned unison strings for natural acoustic shimmer
     const oscA = ctx.createOscillator();
     oscA.setPeriodicWave(this.pianoWave);
-    oscA.frequency.setValueAtTime(freq, now);
+    oscA.frequency.setValueAtTime(freq, startTime);
     oscA.detune.value = -1.6;
 
     const oscB = ctx.createOscillator();
     oscB.setPeriodicWave(this.pianoWave);
-    oscB.frequency.setValueAtTime(freq, now);
+    oscB.frequency.setValueAtTime(freq, startTime);
     oscB.detune.value = +1.8;
 
-    // Subtle sub-warmth sine for rich fundamental body
     const bodyOsc = ctx.createOscillator();
     bodyOsc.type = 'sine';
-    bodyOsc.frequency.setValueAtTime(freq, now);
+    bodyOsc.frequency.setValueAtTime(freq, startTime);
     const bodyGain = ctx.createGain();
     bodyGain.gain.value = 0.34;
 
@@ -217,7 +212,6 @@ class PianoAudioEngine {
     bodyOsc.connect(bodyGain);
     bodyGain.connect(filter);
 
-    // Hammer felt thump transient
     let noiseSrc: AudioBufferSourceNode | null = null;
     if (this.noiseBuffer) {
       noiseSrc = ctx.createBufferSource();
@@ -231,7 +225,7 @@ class PianoAudioEngine {
       noiseSrc.connect(hammerFilter);
       hammerFilter.connect(hammerGain);
       hammerGain.connect(voiceGain);
-      noiseSrc.start(now);
+      noiseSrc.start(startTime);
     }
 
     filter.connect(voiceGain);
@@ -239,15 +233,15 @@ class PianoAudioEngine {
     pan.connect(this.dryGain);
     pan.connect(this.wetGain);
 
-    oscA.start(now);
-    oscB.start(now);
-    bodyOsc.start(now);
+    oscA.start(startTime);
+    oscB.start(startTime);
+    bodyOsc.start(startTime);
 
     let stopped = false;
     const stop = (releaseSec = 0.28) => {
       if (stopped) return;
       stopped = true;
-      const t = ctx.currentTime;
+      const t = Math.max(ctx.currentTime, startTime);
       voiceGain.gain.cancelScheduledValues(t);
       voiceGain.gain.setValueAtTime(Math.max(0.0001, voiceGain.gain.value), t);
       voiceGain.gain.exponentialRampToValueAtTime(0.0001, t + releaseSec);
@@ -261,7 +255,7 @@ class PianoAudioEngine {
         } catch {
           // Already stopped
         }
-      }, releaseSec * 1000 + 40);
+      }, Math.max(0, (t - ctx.currentTime + releaseSec) * 1000 + 50));
     };
 
     this.activeVoices.set(keyId, { stop, sustained: false });
@@ -269,7 +263,7 @@ class PianoAudioEngine {
     if (autoStopSec !== undefined && autoStopSec > 0) {
       setTimeout(() => {
         this.releaseNote(keyId);
-      }, autoStopSec * 1000);
+      }, (Math.max(0, delaySec) + autoStopSec) * 1000);
     }
   }
 
@@ -291,22 +285,22 @@ class PianoAudioEngine {
     this.activeVoices.clear();
   }
 
-  public playMetronomeClick(accent: boolean): void {
+  public playMetronomeClick(accent: boolean, delaySec = 0): void {
     const ctx = this.ensureContext();
     if (!ctx || !this.dryGain) return;
 
-    const now = ctx.currentTime;
+    const startTime = ctx.currentTime + Math.max(0, delaySec);
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'triangle';
-    osc.frequency.setValueAtTime(accent ? 1240 : 860, now);
-    osc.frequency.exponentialRampToValueAtTime(accent ? 620 : 440, now + 0.03);
-    gain.gain.setValueAtTime(accent ? 0.22 : 0.12, now);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.045);
+    osc.frequency.setValueAtTime(accent ? 1240 : 860, startTime);
+    osc.frequency.exponentialRampToValueAtTime(accent ? 620 : 440, startTime + 0.03);
+    gain.gain.setValueAtTime(accent ? 0.22 : 0.12, startTime);
+    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.045);
     osc.connect(gain);
     gain.connect(this.dryGain);
-    osc.start(now);
-    osc.stop(now + 0.05);
+    osc.start(startTime);
+    osc.stop(startTime + 0.05);
   }
 }
 

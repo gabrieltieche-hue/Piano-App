@@ -7,6 +7,7 @@ interface VirtualKeyboardProps {
   activeHeldMidis: Set<number>;
   expectedHandByMidi: Map<number, Hand>;
   expectedWaitMidis: Set<number>;
+  expectedHoldMidis: Set<number>;
   rightHandColor: string;
   leftHandColor: string;
   showNoteNamesOnKeys: boolean;
@@ -21,6 +22,7 @@ export const VirtualKeyboard: React.FC<VirtualKeyboardProps> = ({
   activeHeldMidis,
   expectedHandByMidi,
   expectedWaitMidis,
+  expectedHoldMidis,
   rightHandColor,
   leftHandColor,
   showNoteNamesOnKeys,
@@ -37,9 +39,10 @@ export const VirtualKeyboard: React.FC<VirtualKeyboardProps> = ({
 
   const getKeyHighlightColor = (midi: number): string | null => {
     const isPressed = activeHeldMidis.has(midi);
-    const isWait = expectedWaitMidis.has(midi);
+    const isAttack = expectedWaitMidis.has(midi);
+    const isHold = expectedHoldMidis.has(midi);
     const hand = expectedHandByMidi.get(midi);
-    if (isPressed || isWait) {
+    if (isPressed || isAttack || isHold) {
       return hand === 'left' ? leftHandColor : rightHandColor;
     }
     return null;
@@ -47,7 +50,11 @@ export const VirtualKeyboard: React.FC<VirtualKeyboardProps> = ({
 
   const handleDown = (e: React.PointerEvent, midi: number) => {
     e.stopPropagation();
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    try {
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    } catch {
+      // Synthetic or mouse-emulated pointer events may lack an active native pointerId
+    }
     activePointersRef.current.set(e.pointerId, midi);
     onPressKey(midi);
   };
@@ -57,6 +64,13 @@ export const VirtualKeyboard: React.FC<VirtualKeyboardProps> = ({
     const midi = activePointersRef.current.get(e.pointerId);
     if (midi !== undefined) {
       activePointersRef.current.delete(e.pointerId);
+      try {
+        if ((e.currentTarget as HTMLElement).hasPointerCapture?.(e.pointerId)) {
+          (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore
+      }
       onReleaseKey(midi);
     }
   };
@@ -84,11 +98,13 @@ export const VirtualKeyboard: React.FC<VirtualKeyboardProps> = ({
         <div className="relative w-full h-full flex">
           {whiteKeys.map((k) => {
             const isPressed = activeHeldMidis.has(k.midi);
-            const isExpected = expectedWaitMidis.has(k.midi);
+            const isAttackExpected = expectedWaitMidis.has(k.midi);
+            const isHoldExpected = !isAttackExpected && expectedHoldMidis.has(k.midi);
             const highlight = getKeyHighlightColor(k.midi);
-            const showLabel =
+            const showFullOnWide = totalWhite <= 56;
+            const showAlways =
               showNoteNamesOnKeys &&
-              (totalWhite <= 32 || k.isC || isPressed || isExpected);
+              (totalWhite <= 32 || k.isC || isPressed || isAttackExpected || isHoldExpected);
 
             return (
               <button
@@ -103,29 +119,41 @@ export const VirtualKeyboard: React.FC<VirtualKeyboardProps> = ({
                   width: `${100 / totalWhite}%`,
                   background: isPressed
                     ? `linear-gradient(180deg, ${highlight || '#38BDF8'}CC 0%, ${highlight || '#38BDF8'} 100%)`
-                    : isExpected
-                      ? `linear-gradient(180deg, #E2E8F0 0%, ${highlight}55 100%)`
-                      : 'linear-gradient(180deg, #D8DEE9 0%, #F8FAFC 8%, #FFFFFF 88%, #E2E8F0 100%)',
+                    : isAttackExpected
+                      ? `linear-gradient(180deg, #E2E8F0 0%, ${highlight}66 100%)`
+                      : isHoldExpected
+                        ? `linear-gradient(180deg, #F1F5F9 0%, ${highlight}28 100%)`
+                        : 'linear-gradient(180deg, #D8DEE9 0%, #F8FAFC 8%, #FFFFFF 88%, #E2E8F0 100%)',
                   boxShadow:
-                    (isPressed || isExpected) &&
+                    (isPressed || isAttackExpected) &&
                     visualIntensity !== 'minimal' &&
                     highlight
                       ? `0 0 18px ${highlight}88, inset 0 -4px 8px rgba(0,0,0,0.22)`
                       : 'inset 0 1px 0 rgba(255,255,255,0.9), inset 0 -5px 8px rgba(15,23,42,0.14)',
                 }}
-                className="relative h-full border-r border-slate-900/55 last:border-r-0 rounded-b-[6px] transition-transform duration-75 active:scale-y-[0.985] origin-top flex flex-col justify-end items-center pb-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                className="relative h-full border-r border-slate-900/55 last:border-r-0 rounded-b-[6px] transition-transform duration-75 active:scale-y-[0.985] origin-top flex flex-col justify-end items-center pb-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
               >
-                {isExpected && !isPressed && highlight && (
+                {isAttackExpected && !isPressed && highlight && (
                   <span
-                    className="w-2.5 h-2.5 rounded-full mb-1"
+                    className="w-2.5 h-2.5 rounded-full mb-1 ring-2 ring-white/70"
                     style={{ backgroundColor: highlight }}
+                    title="À frapper"
                   />
                 )}
-                {showLabel && (
+                {isHoldExpected && !isPressed && highlight && (
+                  <span
+                    className="w-3 h-1 rounded-full mb-1 border border-slate-900/40"
+                    style={{ backgroundColor: highlight }}
+                    title="Maintenir la note"
+                  />
+                )}
+                {showNoteNamesOnKeys && (showAlways || showFullOnWide) && (
                   <span
                     className={`font-semibold leading-none tracking-tight ${
+                      showAlways ? 'inline' : 'hidden lg:inline'
+                    } ${
                       totalWhite > 40
-                        ? 'text-[8px] sm:text-[9px]'
+                        ? 'text-[7.5px] xl:text-[8.5px]'
                         : 'text-[10px] sm:text-[11px]'
                     } ${
                       isPressed
@@ -148,7 +176,8 @@ export const VirtualKeyboard: React.FC<VirtualKeyboardProps> = ({
         {/* Sculpted Ebony Black keys */}
         {blackKeys.map((k) => {
           const isPressed = activeHeldMidis.has(k.midi);
-          const isExpected = expectedWaitMidis.has(k.midi);
+          const isAttackExpected = expectedWaitMidis.has(k.midi);
+          const isHoldExpected = !isAttackExpected && expectedHoldMidis.has(k.midi);
           const highlight = getKeyHighlightColor(k.midi);
           const leftPct = (k.xWhiteUnits / totalWhite) * 100;
           const widthPct = (k.widthUnits / totalWhite) * 100;
@@ -167,11 +196,13 @@ export const VirtualKeyboard: React.FC<VirtualKeyboardProps> = ({
                 width: `${widthPct}%`,
                 background: isPressed
                   ? highlight || '#38BDF8'
-                  : isExpected
+                  : isAttackExpected
                     ? `linear-gradient(180deg, #1E293B 0%, ${highlight} 100%)`
-                    : 'linear-gradient(180deg, #060911 0%, #1B2335 76%, #0D1322 92%, #05070D 100%)',
+                    : isHoldExpected
+                      ? `linear-gradient(180deg, #0F172A 0%, ${highlight}88 100%)`
+                      : 'linear-gradient(180deg, #060911 0%, #1B2335 76%, #0D1322 92%, #05070D 100%)',
                 boxShadow:
-                  (isPressed || isExpected) &&
+                  (isPressed || isAttackExpected) &&
                   visualIntensity !== 'minimal' &&
                   highlight
                     ? `0 0 16px ${highlight}AA`

@@ -2,9 +2,11 @@ import {
   buildCalibrationFromMeasurements,
   computeRms,
   DEFAULT_CALIBRATION,
+  detectChromaticNoteFromAudio,
   detectExpectedNotesFromAudio,
   type CalibrationProfile,
 } from '../utils/acousticPitchEngine';
+import { audioEngine } from './audioEngine';
 
 export interface MicInputStatus {
   active: boolean;
@@ -35,18 +37,20 @@ export function saveCalibration(profile: CalibrationProfile): void {
 }
 
 /**
- * Captures raw mono microphone audio (disabling Android call processing filters:
- * echoCancellation: false, noiseSuppression: false, autoGainControl: false)
- * and runs partition-guided spectral emergence detection.
+ * Captures raw mono microphone audio using the single shared AudioContext
+ * (preventing Android audio profile switching / sample-rate resets).
+ * Supports both partition-guided 8192-sample detection and chromatic Free-Play pitch detection.
  */
 class MicAudioInputService {
-  private ctx: AudioContext | null = null;
+  private sourceNode: MediaStreamAudioSourceNode | null = null;
   private stream: MediaStream | null = null;
   private analyser: AnalyserNode | null = null;
   private timeDomainBuffer: Float32Array<ArrayBuffer> | null = null;
   private calibration: CalibrationProfile = loadSavedCalibration();
   private previousEnergies = new Map<number, number>();
   private lastTriggerTimesMs = new Map<number, number>();
+  private lastFreeMidi: number | null = null;
+  private lastFreeTriggerMs = 0;
   private active = false;
   private calibrated = false;
   private sampleRate = 48000;
@@ -70,6 +74,10 @@ class MicAudioInputService {
 
   public isCalibrated(): boolean {
     return this.calibrated;
+  }
+
+  public resetTargetTracking(): void {
+    this.previousEnergies.clear();
   }
 
   public async start(): Promise<MicInputStatus> {
@@ -98,8 +106,6 @@ class MicAudioInputService {
     }
 
     try {
-      // CRITICAL: Disable Android call-processing filters so sustained piano notes
-      // are never attenuated or suppressed as "background noise"
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: false,
@@ -110,24 +116,25 @@ class MicAudioInputService {
         video: false,
       });
 
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext })
-          .webkitAudioContext;
-      const ctx = new AudioCtx();
+      // Reuse shared AudioContext from audioEngine so Android keeps one consistent profile
+      const ctx = audioEngine.getSharedContext();
+      if (!ctx) {
+        stream.getTracks().forEach((t) => t.stop());
+        throw new Error('AudioContext indisponible.');
+      }
       if (ctx.state === 'suspended') {
         await ctx.resume();
       }
 
       const source = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
-      // 4096 samples gives ~85ms window at 48kHz — ideal for low piano frequencies + crisp onset
-      analyser.fftSize = 4096;
+      // 8192 samples (~170ms at 48kHz) resolves low bass notes cleanly while sliding every frame
+      analyser.fftSize = 8192;
       analyser.smoothingTimeConstant = 0;
 
       source.connect(analyser);
 
-      this.ctx = ctx;
+      this.sourceNode = source;
       this.stream = stream;
       this.analyser = analyser;
       this.sampleRate = ctx.sampleRate;
@@ -137,8 +144,9 @@ class MicAudioInputService {
       this.active = true;
       this.previousEnergies.clear();
       this.lastTriggerTimesMs.clear();
+      this.lastFreeMidi = null;
+      this.lastFreeTriggerMs = 0;
 
-      // Check if user already calibrated previously
       try {
         if (localStorage.getItem(CALIBRATION_STORAGE_KEY)) {
           this.calibrated = true;
@@ -171,25 +179,30 @@ class MicAudioInputService {
   }
 
   public stop(): void {
+    if (this.sourceNode) {
+      try {
+        this.sourceNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.sourceNode = null;
+    }
     if (this.stream) {
       this.stream.getTracks().forEach((t) => t.stop());
       this.stream = null;
-    }
-    if (this.ctx) {
-      this.ctx.close().catch(() => {});
-      this.ctx = null;
     }
     this.analyser = null;
     this.timeDomainBuffer = null;
     this.active = false;
     this.previousEnergies.clear();
     this.lastTriggerTimesMs.clear();
+    this.lastFreeMidi = null;
   }
 
   public sampleCurrentRms(): number {
     if (!this.active || !this.analyser || !this.timeDomainBuffer) return 0;
     this.analyser.getFloatTimeDomainData(this.timeDomainBuffer);
-    return computeRms(this.timeDomainBuffer);
+    return computeRms(this.timeDomainBuffer, Math.min(this.timeDomainBuffer.length, 2048));
   }
 
   public finalizeCalibration(
@@ -209,10 +222,6 @@ class MicAudioInputService {
     return profile;
   }
 
-  /**
-   * Monitors ONLY the expected target MIDI notes at the current score position.
-   * Returns newly detected attack onsets and current live input level.
-   */
   public pollTargetNotes(targetMidis: number[]): {
     triggeredMidis: number[];
     liveLevel: number;
@@ -232,7 +241,7 @@ class MicAudioInputService {
       lastTriggerTimesMs: this.lastTriggerTimesMs,
       nowMs,
       calibration: this.calibration,
-      cooldownMs: 170,
+      cooldownMs: 175,
     });
 
     for (const [midi, energy] of result.activeEnergies.entries()) {
@@ -242,13 +251,53 @@ class MicAudioInputService {
       this.lastTriggerTimesMs.set(midi, nowMs);
     }
 
-    // Normalize RMS for visual VU meter (0..1)
     const peakRef = Math.max(0.05, this.calibration.pianoPeakRms);
     const liveLevel = Math.min(1, result.currentRms / peakRef);
 
     return {
       triggeredMidis: result.triggeredMidis,
       liveLevel,
+    };
+  }
+
+  /**
+   * Free-play chromatic detection when playing without an imposed score.
+   */
+  public pollFreeChromaticNote(): {
+    activeMidi: number | null;
+    isNewOnset: boolean;
+    liveLevel: number;
+  } {
+    if (!this.active || !this.analyser || !this.timeDomainBuffer) {
+      return { activeMidi: null, isNewOnset: false, liveLevel: 0 };
+    }
+
+    this.analyser.getFloatTimeDomainData(this.timeDomainBuffer);
+    const nowMs = performance.now();
+
+    const res = detectChromaticNoteFromAudio({
+      samples: this.timeDomainBuffer,
+      sampleRate: this.sampleRate,
+      calibration: this.calibration,
+      previousMidi: this.lastFreeMidi,
+      lastTriggerTimeMs: this.lastFreeTriggerMs,
+      nowMs,
+    });
+
+    if (res.midi !== null) {
+      if (res.isNewOnset) {
+        this.lastFreeTriggerMs = nowMs;
+      }
+      this.lastFreeMidi = res.midi;
+    } else {
+      this.lastFreeMidi = null;
+    }
+
+    const peakRef = Math.max(0.05, this.calibration.pianoPeakRms);
+    return {
+      activeMidi: res.midi,
+      isNewOnset: res.isNewOnset,
+      liveLevel: Math.min(1, res.rms / peakRef),
     };
   }
 }

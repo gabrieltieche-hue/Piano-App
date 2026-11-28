@@ -372,6 +372,31 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 className="w-full accent-sky-400"
               />
             </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-xs text-slate-300">
+                <div>
+                  <div>Compensation latence audio Android</div>
+                  <div className="text-[11px] text-slate-400">
+                    Anticipe le son sur le visuel (40–100 ms sur haut-parleurs tablette)
+                  </div>
+                </div>
+                <span className="font-mono-tabular text-sky-300">
+                  {settings.audioLatencyMs} ms
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={200}
+                step={5}
+                value={settings.audioLatencyMs}
+                onChange={(e) =>
+                  onUpdateSettings({ audioLatencyMs: Number(e.target.value) })
+                }
+                className="w-full accent-sky-400"
+              />
+            </div>
           </section>
         </div>
       </div>

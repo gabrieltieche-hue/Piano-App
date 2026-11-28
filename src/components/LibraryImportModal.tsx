@@ -95,6 +95,11 @@ export const LibraryImportModal: React.FC<LibraryImportModalProps> = ({
       } else if (name.endsWith('.pdf')) {
         setBusyMessage('Analyse optique locale du PDF sur votre tablette…');
         const result = await importPdfLocally(file, splitPoint);
+        if (result.notesDetected === 0) {
+          throw new Error(
+            'Aucune portée ou note détectée dans ce PDF (essayez une page plus contrastée ou un fichier MusicXML/MIDI).'
+          );
+        }
         onImportPiece(result.piece, true);
         handleClose();
       } else if (
@@ -106,6 +111,11 @@ export const LibraryImportModal: React.FC<LibraryImportModalProps> = ({
       ) {
         setBusyMessage('Reconnaissance optique locale de la photo…');
         const result = await importImageLocally(file, file.name, splitPoint);
+        if (result.notesDetected === 0) {
+          throw new Error(
+            'Aucune portée ou note lisible sur cette photo. Cadrez bien les portées à plat avec un bon éclairage.'
+          );
+        }
         onImportPiece(result.piece, true);
         handleClose();
       } else {
@@ -168,6 +178,11 @@ export const LibraryImportModal: React.FC<LibraryImportModalProps> = ({
         `Photo ${new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}`,
         splitPoint
       );
+      if (res.notesDetected === 0) {
+        throw new Error(
+          'Aucune note détectée sur la photo. Placez la partition bien à plat sous un bon éclairage.'
+        );
+      }
       onImportPiece(res.piece, true);
       handleClose();
     } catch (err) {

@@ -1,6 +1,6 @@
 export type Hand = 'right' | 'left';
 export type HandSelection = 'both' | 'right' | 'left';
-export type PracticeMode = 'listen' | 'wait' | 'rhythm';
+export type PracticeMode = 'free' | 'listen' | 'wait' | 'rhythm';
 export type VisualIntensity = 'full' | 'subtle' | 'minimal';
 export type SourceFormat = 'starter' | 'midi' | 'musicxml' | 'pdf' | 'image';
 
@@ -16,6 +16,15 @@ export interface NoteEvent {
   voice?: number;
 }
 
+export interface LivePlayedNote {
+  id: string;
+  midi: number;
+  startRealMs: number;
+  endRealMs: number | null; // null while key is still held
+  hand: Hand;
+  velocity: number;
+}
+
 export interface Piece {
   id: string;
   title: string;
@@ -24,7 +33,7 @@ export interface Piece {
   createdAt: number;
   updatedAt: number;
   bpm: number;
-  timeSignature: [number, number]; // e.g. [4, 4] or [3, 4]
+  timeSignature: [number, number]; // e.g. [4, 4], [3, 4], [3, 8], [6, 8]
   totalMeasures: number;
   duration: number; // seconds at 100% tempo
   splitPoint: number; // MIDI note number (default 60 = Do4)
@@ -76,6 +85,7 @@ export interface PracticeSettings {
   otherHandVolume: number; // 0..1
   waitRequireHold: boolean;
   waitChordToleranceMs: number; // e.g. 120
+  audioLatencyMs: number; // 0..200 ms Android speaker latency compensation
   metronomeEnabled: boolean;
   preCountEnabled: boolean;
   loopPauseSeconds: number; // 0..4
@@ -98,6 +108,7 @@ export const DEFAULT_PRACTICE_SETTINGS: PracticeSettings = {
   otherHandVolume: 0.45,
   waitRequireHold: true,
   waitChordToleranceMs: 120,
+  audioLatencyMs: 45,
   metronomeEnabled: false,
   preCountEnabled: true,
   loopPauseSeconds: 1,

@@ -177,7 +177,13 @@ export const ScoreProgressModal: React.FC<ScoreProgressModalProps> = ({
                         })}
                       </span>
                       <span className="text-slate-400">
-                        {s.mode === 'rhythm' ? 'Rythme' : s.mode === 'wait' ? 'Attente' : 'Écoute'}
+                        {s.mode === 'rhythm'
+                          ? 'Rythme'
+                          : s.mode === 'wait'
+                            ? 'Attente'
+                            : s.mode === 'free'
+                              ? 'Libre'
+                              : 'Écoute'}
                         {' · '}
                         <span className="font-mono-tabular">{s.tempoPercent}%</span>
                       </span>

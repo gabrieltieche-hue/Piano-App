@@ -18,29 +18,19 @@ export interface DetectedStaff {
 const TREBLE_DIATONIC_MIDI = [60, 62, 64, 65, 67, 69, 71, 72, 74, 76, 77, 79, 81, 83, 84]; // C4..C6
 const BASS_DIATONIC_MIDI = [40, 41, 43, 45, 47, 48, 50, 52, 53, 55, 57, 59, 60]; // E2..C4
 
-/**
- * Converts a diatonic staff offset relative to the top line of a 5-line staff to MIDI pitch.
- * offset = 0 -> top line (F5 in treble, A3 in bass).
- * offset = 8 -> bottom line (E4 in treble, G2 in bass).
- */
 export function staffOffsetToMidi(offsetFromTopLine: number, clef: 'treble' | 'bass'): number {
   const rounded = Math.round(offsetFromTopLine);
   if (clef === 'treble') {
-    // Top line is F5 (MIDI 77, index 10 in TREBLE_DIATONIC_MIDI)
     const idx = 10 - rounded;
     const clampedIdx = Math.max(0, Math.min(TREBLE_DIATONIC_MIDI.length - 1, idx));
     return TREBLE_DIATONIC_MIDI[clampedIdx];
   } else {
-    // Top line is A3 (MIDI 57, index 10 in BASS_DIATONIC_MIDI)
     const idx = 10 - rounded;
     const clampedIdx = Math.max(0, Math.min(BASS_DIATONIC_MIDI.length - 1, idx));
     return BASS_DIATONIC_MIDI[clampedIdx];
   }
 }
 
-/**
- * Builds grayscale binary mask (1 = ink, 0 = paper) using adaptive row brightness threshold.
- */
 function binarizeImage(page: OmrPageImage): { binary: Uint8Array; width: number; height: number } {
   const { width, height, data } = page;
   const gray = new Uint8Array(width * height);
@@ -65,6 +55,80 @@ function binarizeImage(page: OmrPageImage): { binary: Uint8Array; width: number;
 }
 
 /**
+ * Estimates small page tilt (-6° to +6°) by maximizing horizontal staff line projection peak energy
+ * and rotates the binary mask back upright when |angle| >= 0.4°.
+ */
+function deskewBinary(
+  binary: Uint8Array,
+  width: number,
+  height: number
+): Uint8Array {
+  // Downsample points for fast angle search on tablets
+  const stepX = Math.max(2, Math.floor(width / 220));
+  const stepY = Math.max(2, Math.floor(height / 220));
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+
+  let bestAngleDeg = 0;
+  let bestScore = -1;
+
+  for (let deg = -6; deg <= 6; deg += 0.5) {
+    const rad = (deg * Math.PI) / 180;
+    const sinA = Math.sin(rad);
+    const cosA = Math.cos(rad);
+    const hist = new Float32Array(height);
+
+    for (let y = 0; y < height; y += stepY) {
+      const dy = y - cy;
+      const rowOff = y * width;
+      for (let x = 0; x < width; x += stepX) {
+        if (binary[rowOff + x] === 1) {
+          const yr = Math.round(-(x - cx) * sinA + dy * cosA + cy);
+          if (yr >= 0 && yr < height) {
+            hist[yr] += 1;
+          }
+        }
+      }
+    }
+
+    // Score sharpness of horizontal projection peaks
+    let score = 0;
+    for (let i = 0; i < height; i++) {
+      score += hist[i] * hist[i];
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestAngleDeg = deg;
+    }
+  }
+
+  if (Math.abs(bestAngleDeg) < 0.4) {
+    return binary;
+  }
+
+  // Inverse rotate binary image by bestAngleDeg
+  const rad = (bestAngleDeg * Math.PI) / 180;
+  const cosA = Math.cos(rad);
+  const sinA = Math.sin(rad);
+  const out = new Uint8Array(width * height);
+
+  for (let y = 0; y < height; y++) {
+    const dy = y - cy;
+    const dstOff = y * width;
+    for (let x = 0; x < width; x++) {
+      const dx = x - cx;
+      const sx = Math.round(dx * cosA - dy * sinA + cx);
+      const sy = Math.round(dx * sinA + dy * cosA + cy);
+      if (sx >= 0 && sx < width && sy >= 0 && sy < height) {
+        out[dstOff + x] = binary[sy * width + sx];
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
  * Detects 5-line musical staves via horizontal ink projection profile.
  */
 export function detectStavesFromBinary(
@@ -82,16 +146,14 @@ export function detectStavesFromBinary(
     rowCounts[y] = count / Math.max(1, width);
   }
 
-  // Staff lines typically span >= 35% of the page width
   const linePeakIndices: number[] = [];
   let y = 1;
   while (y < height - 1) {
-    if (rowCounts[y] >= 0.34 && rowCounts[y] >= rowCounts[y - 1] && rowCounts[y] >= rowCounts[y + 1]) {
-      // Cluster adjacent thick line pixels into one center Y
+    if (rowCounts[y] >= 0.30 && rowCounts[y] >= rowCounts[y - 1] && rowCounts[y] >= rowCounts[y + 1]) {
       let sumY = y;
       let countY = 1;
       let ny = y + 1;
-      while (ny < height && rowCounts[ny] >= 0.30) {
+      while (ny < height && rowCounts[ny] >= 0.26) {
         sumY += ny;
         countY++;
         ny++;
@@ -103,7 +165,6 @@ export function detectStavesFromBinary(
     }
   }
 
-  // Group consecutive groups of 5 evenly-spaced lines
   const staves: DetectedStaff[] = [];
   let i = 0;
   while (i + 4 < linePeakIndices.length) {
@@ -117,7 +178,7 @@ export function detectStavesFromBinary(
     const avgSpacing = diffs.reduce((a, b) => a + b, 0) / 4;
     const maxDev = Math.max(...diffs.map((d) => Math.abs(d - avgSpacing)));
 
-    if (avgSpacing >= 3 && avgSpacing <= 48 && maxDev <= Math.max(3, avgSpacing * 0.4)) {
+    if (avgSpacing >= 3 && avgSpacing <= 48 && maxDev <= Math.max(3, avgSpacing * 0.42)) {
       staves.push({
         lineYs: candidate,
         lineSpacing: avgSpacing,
@@ -135,7 +196,8 @@ export function detectStavesFromBinary(
 }
 
 /**
- * Extracts notehead blobs along detected staves and maps them to NoteEvents.
+ * Extracts BOTH solid noteheads (noires/croches) AND hollow noteheads (blanches/rondes)
+ * along detected staves, rejecting narrow barlines/stems and clef margins.
  */
 function detectNotesInStaff(
   binary: Uint8Array,
@@ -143,49 +205,71 @@ function detectNotesInStaff(
   height: number,
   staff: DetectedStaff,
   systemOffsetSec: number,
-  bpm: number
+  bpm: number,
+  beatsPerSystem: number
 ): NoteEvent[] {
   const spacing = staff.lineSpacing;
   const searchTop = Math.max(0, Math.round(staff.topY - spacing * 2.5));
   const searchBottom = Math.min(height - 1, Math.round(staff.bottomY + spacing * 2.5));
-  const minX = Math.round(width * 0.08); // Skip clef / key sig margin
+  const minX = Math.round(width * 0.09); // Skip clef / key sig / time sig margin
   const maxX = Math.round(width * 0.96);
 
   const radiusY = Math.max(2, Math.round(spacing * 0.42));
-  const radiusX = Math.max(2, Math.round(spacing * 0.55));
+  const radiusX = Math.max(2, Math.round(spacing * 0.56));
+  const innerRY = Math.max(1, Math.floor(radiusY * 0.45));
+  const innerRX = Math.max(1, Math.floor(radiusX * 0.45));
 
-  // Scan columns for dark notehead clusters (avoiding thin staff lines alone)
-  const candidates: { x: number; y: number; score: number }[] = [];
+  const candidates: { x: number; y: number; score: number; isHollow: boolean }[] = [];
   const stepX = Math.max(2, Math.round(spacing * 0.35));
   const stepY = Math.max(1, Math.round(spacing * 0.25));
 
   for (let x = minX; x < maxX; x += stepX) {
     for (let y = searchTop; y <= searchBottom; y += stepY) {
-      // Skip if right on a thin horizontal line with no vertical body
-      let inkCount = 0;
-      let total = 0;
+      let outerInk = 0;
+      let outerTotal = 0;
+      let ringInk = 0;
+      let ringTotal = 0;
+      let innerInk = 0;
+      let innerTotal = 0;
+
       for (let dy = -radiusY; dy <= radiusY; dy++) {
         const py = y + dy;
         if (py < 0 || py >= height) continue;
         const row = py * width;
+        const inInnerY = Math.abs(dy) <= innerRY;
         for (let dx = -radiusX; dx <= radiusX; dx++) {
           const px = x + dx;
           if (px < 0 || px >= width) continue;
-          total++;
-          if (binary[row + px] === 1) inkCount++;
+          const ink = binary[row + px];
+          outerTotal++;
+          outerInk += ink;
+          if (inInnerY && Math.abs(dx) <= innerRX) {
+            innerTotal++;
+            innerInk += ink;
+          } else {
+            ringTotal++;
+            ringInk += ink;
+          }
         }
       }
-      const density = inkCount / Math.max(1, total);
-      // Noteheads have high compact density (0.48..0.95) whereas an empty staff line is ~0.18..0.28
-      if (density >= 0.46) {
-        candidates.push({ x, y, score: density });
+
+      const outerDensity = outerInk / Math.max(1, outerTotal);
+      const ringDensity = ringInk / Math.max(1, ringTotal);
+      const innerDensity = innerInk / Math.max(1, innerTotal);
+
+      // 1. Solid notehead (filled noir blob)
+      if (outerDensity >= 0.46) {
+        candidates.push({ x, y, score: outerDensity, isHollow: false });
+      }
+      // 2. Hollow notehead (blanche / ronde: dark oval ring around lighter center)
+      else if (ringDensity >= 0.44 && innerDensity <= 0.34 && outerDensity >= 0.28) {
+        candidates.push({ x, y, score: ringDensity * 0.92, isHollow: true });
       }
     }
   }
 
-  // Non-maximum suppression: merge candidates closer than ~0.85 * spacing
   candidates.sort((a, b) => b.score - a.score);
-  const kept: { x: number; y: number }[] = [];
+  const kept: { x: number; y: number; isHollow: boolean }[] = [];
   const minDistX = Math.max(4, spacing * 1.15);
   const minDistY = Math.max(3, spacing * 0.6);
 
@@ -194,14 +278,13 @@ function detectNotesInStaff(
       (k) => Math.abs(k.x - c.x) < minDistX && Math.abs(k.y - c.y) < minDistY
     );
     if (!overlaps) {
-      kept.push({ x: c.x, y: c.y });
+      kept.push({ x: c.x, y: c.y, isHollow: c.isHollow });
     }
   }
 
   kept.sort((a, b) => a.x - b.x || a.y - b.y);
 
   const quarterSec = 60 / Math.max(30, bpm);
-  const systemDurationSec = 16 * quarterSec; // ~4 measures per system row
   const spanX = Math.max(1, maxX - minX);
   const hand: Hand = staff.clef === 'treble' ? 'right' : 'left';
 
@@ -209,8 +292,7 @@ function detectNotesInStaff(
     const offsetSteps = (pt.y - staff.topY) / (spacing * 0.5);
     const midi = staffOffsetToMidi(offsetSteps, staff.clef);
     const relX = (pt.x - minX) / spanX;
-    // Quantize to eighth-note grid
-    const rawBeats = relX * 16;
+    const rawBeats = relX * beatsPerSystem;
     const quantizedBeats = Math.round(rawBeats * 2) / 2;
     const time = systemOffsetSec + quantizedBeats * quarterSec;
 
@@ -218,7 +300,7 @@ function detectNotesInStaff(
       id: `omr-${staff.clef}-${idx}-${midi}`,
       midi,
       time,
-      duration: quarterSec * 0.9,
+      duration: pt.isHollow ? quarterSec * 1.9 : quarterSec * 0.9,
       velocity: 85,
       hand,
       measure: 1,
@@ -233,7 +315,8 @@ export interface OmrAnalysisResult {
 }
 
 /**
- * Runs 100% local OMR across one or more rendered score pages (PDF or Photo).
+ * Runs 100% local OMR across one or more rendered score pages (PDF or Photo),
+ * with automatic page deskewing and solid + hollow notehead recognition.
  */
 export function analyzeScoreImagesLocally(
   pages: OmrPageImage[],
@@ -249,34 +332,39 @@ export function analyzeScoreImagesLocally(
   const timeSignature: [number, number] = options.timeSignature ?? [4, 4];
   const splitPoint = options.splitPoint ?? 60;
   const quarterSec = 60 / bpm;
-  const systemDuration = 16 * quarterSec;
+  const beatsPerMeasureQuarter = timeSignature[0] * (4 / timeSignature[1]);
+  const beatsPerSystem = beatsPerMeasureQuarter * 4;
+  const systemDuration = beatsPerSystem * quarterSec;
 
   const allNotes: NoteEvent[] = [];
   let totalStaves = 0;
   let systemTimeOffset = 0;
 
   for (const page of pages) {
-    const { binary, width, height } = binarizeImage(page);
+    const { binary: rawBinary, width, height } = binarizeImage(page);
+    const binary = deskewBinary(rawBinary, width, height);
     const staves = detectStavesFromBinary(binary, width, height);
     totalStaves += staves.length;
 
-    // Pair staves into Grand Staff systems (Treble + Bass)
     for (let s = 0; s < staves.length; s += 2) {
       const treble = staves[s];
       treble.clef = 'treble';
       const bass = staves[s + 1];
       if (bass) bass.clef = 'bass';
 
-      allNotes.push(...detectNotesInStaff(binary, width, height, treble, systemTimeOffset, bpm));
+      allNotes.push(
+        ...detectNotesInStaff(binary, width, height, treble, systemTimeOffset, bpm, beatsPerSystem)
+      );
       if (bass) {
-        allNotes.push(...detectNotesInStaff(binary, width, height, bass, systemTimeOffset, bpm));
+        allNotes.push(
+          ...detectNotesInStaff(binary, width, height, bass, systemTimeOffset, bpm, beatsPerSystem)
+        );
       }
 
       systemTimeOffset += systemDuration;
     }
   }
 
-  // Deduplicate simultaneous identical pitches caused by stems
   const deduped: NoteEvent[] = [];
   for (const n of allNotes) {
     const dup = deduped.some(

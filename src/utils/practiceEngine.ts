@@ -6,11 +6,22 @@ import type {
   RhythmJudgment,
 } from '../types/music';
 
-export function getMeasureDurationSec(bpm: number, timeSignature: [number, number]): number {
+/**
+ * Duration of one notated beat (the denominator of timeSignature) in seconds at 100% tempo.
+ * In 4/4 or 3/4, beatType=4 -> 1 quarter note = 60/bpm.
+ * In 3/8 or 6/8, beatType=8 -> 1 eighth note = (60/bpm) * 0.5.
+ * In 2/2, beatType=2 -> 1 half note = (60/bpm) * 2.
+ */
+export function getBeatDurationSec(bpm: number, timeSignature: [number, number]): number {
   const safeBpm = Math.max(20, Math.min(300, bpm || 100));
-  const [beats, beatType] = timeSignature;
+  const beatType = Math.max(1, timeSignature[1] || 4);
   const quarterSec = 60 / safeBpm;
-  return beats * (4 / beatType) * quarterSec;
+  return quarterSec * (4 / beatType);
+}
+
+export function getMeasureDurationSec(bpm: number, timeSignature: [number, number]): number {
+  const beats = Math.max(1, timeSignature[0] || 4);
+  return beats * getBeatDurationSec(bpm, timeSignature);
 }
 
 /**
@@ -81,16 +92,18 @@ export function isHandActive(noteHand: 'right' | 'left', handMode: HandSelection
 export interface WaitEvaluationResult {
   shouldWait: boolean;
   nextTargetTime: number | null;
+  catchUpTime: number | null;
   newlySatisfiedIds: string[];
   requiredAttackMidis: number[];
   requiredHoldMidis: number[];
 }
 
 /**
- * Intelligent Wait Mode evaluator:
- * - Groups target notes within chordToleranceSec
- * - Checks if all required attack pitches are currently held
- * - Optionally requires sustained notes from earlier beats to remain held (waitRequireHold)
+ * Adaptive Wait Mode evaluator:
+ * - Accepts early hits within `earlyAcceptanceSec` (smoothly catches score clock up to `nextNote.time`)
+ * - Groups chords starting within `chordToleranceSec`
+ * - Respects sustain pedal (`sustainDown`): sustained earlier notes stay satisfied while pedaled
+ * - Distinguishes `requiredAttackMidis` (keys to strike now) from `requiredHoldMidis` (keys to keep holding)
  */
 export function evaluateWaitMode(params: {
   currentTime: number;
@@ -100,6 +113,8 @@ export function evaluateWaitMode(params: {
   activeHeldMidis: Set<number>;
   requireHold: boolean;
   chordToleranceSec: number;
+  earlyAcceptanceSec?: number;
+  sustainDown?: boolean;
   loopStartTime?: number;
   loopEndTime?: number;
 }): WaitEvaluationResult {
@@ -111,6 +126,8 @@ export function evaluateWaitMode(params: {
     activeHeldMidis,
     requireHold,
     chordToleranceSec,
+    earlyAcceptanceSec = 0.2,
+    sustainDown = false,
     loopStartTime = 0,
     loopEndTime = Infinity,
   } = params;
@@ -128,17 +145,19 @@ export function evaluateWaitMode(params: {
     return {
       shouldWait: false,
       nextTargetTime: null,
+      catchUpTime: null,
       newlySatisfiedIds: [],
       requiredAttackMidis: [],
       requiredHoldMidis: [],
     };
   }
 
-  // Only pause once playback reaches the note's time (with small 25ms lookahead buffer)
-  if (currentTime + 0.025 < nextNote.time) {
+  // Too far ahead of next note: keep scrolling freely
+  if (currentTime + earlyAcceptanceSec < nextNote.time) {
     return {
       shouldWait: false,
       nextTargetTime: nextNote.time,
+      catchUpTime: null,
       newlySatisfiedIds: [],
       requiredAttackMidis: [],
       requiredHoldMidis: [],
@@ -155,40 +174,57 @@ export function evaluateWaitMode(params: {
 
   const requiredAttackMidis = Array.from(new Set(chordGroup.map((n) => n.midi)));
 
-  // Any already-satisfied note in the active hand that is still sounding at nextNote.time
-  // (sustained half/whole note while another voice moves)
-  const requiredHoldMidis = requireHold
-    ? Array.from(
-        new Set(
-          activeNotes
-            .filter(
-              (n) =>
-                satisfiedIds.has(n.id) &&
-                n.time < nextNote.time - 0.02 &&
-                n.time + n.duration > nextNote.time + 0.08 &&
-                !requiredAttackMidis.includes(n.midi)
-            )
-            .map((n) => n.midi)
+  // Already-satisfied notes still sounding at nextNote.time (unless sustain pedal is holding them)
+  const requiredHoldMidis =
+    requireHold && !sustainDown
+      ? Array.from(
+          new Set(
+            activeNotes
+              .filter(
+                (n) =>
+                  satisfiedIds.has(n.id) &&
+                  n.time < nextNote.time - 0.02 &&
+                  n.time + n.duration > nextNote.time + 0.08 &&
+                  !requiredAttackMidis.includes(n.midi)
+              )
+              .map((n) => n.midi)
+          )
         )
-      )
-    : [];
+      : [];
 
   const attacksMet = requiredAttackMidis.every((m) => activeHeldMidis.has(m));
   const holdsMet = requiredHoldMidis.every((m) => activeHeldMidis.has(m));
 
+  // Hit satisfied either right on time or within early acceptance window!
   if (attacksMet && holdsMet) {
+    const catchUpTime =
+      currentTime < nextNote.time ? nextNote.time : null;
     return {
       shouldWait: false,
       nextTargetTime: nextNote.time,
+      catchUpTime,
       newlySatisfiedIds: chordGroup.map((n) => n.id),
       requiredAttackMidis,
       requiredHoldMidis,
     };
   }
 
+  // Not yet played: keep scrolling smoothly until we hit the pause line (nextNote.time - 0.015)
+  if (currentTime + 0.015 < nextNote.time) {
+    return {
+      shouldWait: false,
+      nextTargetTime: nextNote.time,
+      catchUpTime: null,
+      newlySatisfiedIds: [],
+      requiredAttackMidis: [],
+      requiredHoldMidis: [],
+    };
+  }
+
   return {
     shouldWait: true,
     nextTargetTime: nextNote.time,
+    catchUpTime: null,
     newlySatisfiedIds: [],
     requiredAttackMidis,
     requiredHoldMidis,
@@ -200,10 +236,12 @@ export interface RhythmHitResult {
   measure: number | null;
   judgment: RhythmJudgment;
   deltaMs: number;
+  upcomingEarlyMatch: boolean;
 }
 
 /**
  * Evaluates a user key press in Rhythm / Continuous Flow mode.
+ * Avoids double-penalizing slightly early hits by checking an extended anticipation horizon.
  */
 export function evaluateRhythmKeyPress(params: {
   playedMidi: number;
@@ -221,11 +259,11 @@ export function evaluateRhythmKeyPress(params: {
     handMode,
     judgedNoteIds,
     tempoScale = 1,
-    timingWindowSec = 0.28,
+    timingWindowSec = 0.32,
   } = params;
 
-  // Convert timing window to score-time seconds so slower practice feels fair
   const scoreWindow = timingWindowSec * Math.max(0.5, tempoScale);
+  const earlyHorizon = Math.max(scoreWindow, 0.42 * Math.max(0.5, tempoScale));
 
   let bestNote: NoteEvent | null = null;
   let bestAbsDelta = Infinity;
@@ -236,9 +274,12 @@ export function evaluateRhythmKeyPress(params: {
     if (judgedNoteIds.has(n.id)) continue;
     if (n.midi !== playedMidi) continue;
 
+    // delta < 0 means played early (currentTime < n.time)
     const delta = currentTime - n.time;
     const absDelta = Math.abs(delta);
-    if (absDelta <= scoreWindow && absDelta < bestAbsDelta) {
+    const maxAllowed = delta < 0 ? earlyHorizon : scoreWindow;
+
+    if (absDelta <= maxAllowed && absDelta < bestAbsDelta) {
       bestAbsDelta = absDelta;
       bestDelta = delta;
       bestNote = n;
@@ -251,19 +292,21 @@ export function evaluateRhythmKeyPress(params: {
       measure: null,
       judgment: 'wrong',
       deltaMs: 0,
+      upcomingEarlyMatch: false,
     };
   }
 
   const realDeltaMs = Math.round((bestDelta / Math.max(0.1, tempoScale)) * 1000);
   const absRealMs = Math.abs(realDeltaMs);
   const judgment: RhythmJudgment =
-    absRealMs <= 95 ? 'perfect' : absRealMs <= 190 ? 'good' : 'late';
+    absRealMs <= 105 ? 'perfect' : absRealMs <= 215 ? 'good' : 'late';
 
   return {
     matchedNoteId: bestNote.id,
     measure: bestNote.measure,
     judgment,
     deltaMs: realDeltaMs,
+    upcomingEarlyMatch: realDeltaMs < -240,
   };
 }
 
@@ -318,10 +361,6 @@ export function calculateSessionSummary(params: {
   };
 }
 
-/**
- * Auto-progression logic: when enabled in a loop, increments tempo by +step% (up to 100%)
- * if the loop completed cleanly.
- */
 export function computeNextAutoProgressTempo(params: {
   currentTempoPercent: number;
   accuracyPercent: number;

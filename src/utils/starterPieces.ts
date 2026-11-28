@@ -87,60 +87,65 @@ function createBachPreludeSpecs(): RawSpec[] {
   return specs;
 }
 
-// 2. Lettre à Élise (thème principal) — L. van Beethoven
+// 2. Lettre à Élise (thème principal) — L. van Beethoven (en 3/8 avec levée authentique)
 function createFurEliseSpecs(): RawSpec[] {
   const s: RawSpec[] = [];
-  // 3/8 -> represent in 3/4 with comfortable pulse
+  // Unit = 1 croche (eighth note = 0.5 quarter note in our RawSpec).
+  // Pickup measure (2 croches on beats 1..2 of M1 -> real downbeat at beat 1.5 = M2 beat 1!)
   const motif = (start: number) => {
+    // Pickup Mi5 - Ré#5 (2 sixteenth/eighth feel)
     s.push({ midi: 76, beat: start, beats: 0.45, hand: 'right', fingering: 5 });
     s.push({ midi: 75, beat: start + 0.5, beats: 0.45, hand: 'right', fingering: 4 });
+    // Downbeat Mi5 - Ré#5 - Mi5 - Si4 - Ré5 - Do5
     s.push({ midi: 76, beat: start + 1.0, beats: 0.45, hand: 'right', fingering: 5 });
     s.push({ midi: 75, beat: start + 1.5, beats: 0.45, hand: 'right', fingering: 4 });
     s.push({ midi: 76, beat: start + 2.0, beats: 0.45, hand: 'right', fingering: 5 });
     s.push({ midi: 71, beat: start + 2.5, beats: 0.45, hand: 'right', fingering: 2 });
     s.push({ midi: 74, beat: start + 3.0, beats: 0.45, hand: 'right', fingering: 4 });
     s.push({ midi: 72, beat: start + 3.5, beats: 0.45, hand: 'right', fingering: 3 });
+    // Downbeat La4 + LH Am arpeggio
     s.push({ midi: 69, beat: start + 4.0, beats: 0.95, hand: 'right', fingering: 1 });
-    // LH Am arpeggio
     s.push({ midi: 45, beat: start + 4.0, beats: 0.45, hand: 'left', fingering: 5 });
     s.push({ midi: 52, beat: start + 4.5, beats: 0.45, hand: 'left', fingering: 2 });
     s.push({ midi: 57, beat: start + 5.0, beats: 0.45, hand: 'left', fingering: 1 });
   };
 
-  motif(0);
-  // Cadence 1 (Do-Mi-La-Si)
-  s.push({ midi: 60, beat: 5.5, beats: 0.45, hand: 'right', fingering: 1 });
-  s.push({ midi: 64, beat: 6.0, beats: 0.45, hand: 'right', fingering: 2 });
-  s.push({ midi: 69, beat: 6.5, beats: 0.45, hand: 'right', fingering: 4 });
-  s.push({ midi: 71, beat: 7.0, beats: 0.95, hand: 'right', fingering: 5 });
-  s.push({ midi: 40, beat: 7.0, beats: 0.45, hand: 'left', fingering: 5 });
-  s.push({ midi: 52, beat: 7.5, beats: 0.45, hand: 'left', fingering: 2 });
-  s.push({ midi: 56, beat: 8.0, beats: 0.45, hand: 'left', fingering: 1 });
+  // Start after 1 beat pickup offset so barlines fall cleanly on downbeats
+  const p = 0.5;
+  motif(p);
+  // Cadence 1 (Do-Mi-La | Si)
+  s.push({ midi: 60, beat: p + 5.5, beats: 0.45, hand: 'right', fingering: 1 });
+  s.push({ midi: 64, beat: p + 6.0, beats: 0.45, hand: 'right', fingering: 2 });
+  s.push({ midi: 69, beat: p + 6.5, beats: 0.45, hand: 'right', fingering: 4 });
+  s.push({ midi: 71, beat: p + 7.0, beats: 0.95, hand: 'right', fingering: 5 });
+  s.push({ midi: 40, beat: p + 7.0, beats: 0.45, hand: 'left', fingering: 5 });
+  s.push({ midi: 52, beat: p + 7.5, beats: 0.45, hand: 'left', fingering: 2 });
+  s.push({ midi: 56, beat: p + 8.0, beats: 0.45, hand: 'left', fingering: 1 });
 
-  // Mi-Sol#-Si-Do
-  s.push({ midi: 64, beat: 8.5, beats: 0.45, hand: 'right', fingering: 1 });
-  s.push({ midi: 68, beat: 9.0, beats: 0.45, hand: 'right', fingering: 2 });
-  s.push({ midi: 71, beat: 9.5, beats: 0.45, hand: 'right', fingering: 4 });
-  s.push({ midi: 72, beat: 10.0, beats: 0.95, hand: 'right', fingering: 5 });
-  s.push({ midi: 45, beat: 10.0, beats: 0.45, hand: 'left', fingering: 5 });
-  s.push({ midi: 52, beat: 10.5, beats: 0.45, hand: 'left', fingering: 2 });
-  s.push({ midi: 57, beat: 11.0, beats: 0.45, hand: 'left', fingering: 1 });
+  // Mi-Sol#-Si | Do
+  s.push({ midi: 64, beat: p + 8.5, beats: 0.45, hand: 'right', fingering: 1 });
+  s.push({ midi: 68, beat: p + 9.0, beats: 0.45, hand: 'right', fingering: 2 });
+  s.push({ midi: 71, beat: p + 9.5, beats: 0.45, hand: 'right', fingering: 4 });
+  s.push({ midi: 72, beat: p + 10.0, beats: 0.95, hand: 'right', fingering: 5 });
+  s.push({ midi: 45, beat: p + 10.0, beats: 0.45, hand: 'left', fingering: 5 });
+  s.push({ midi: 52, beat: p + 10.5, beats: 0.45, hand: 'left', fingering: 2 });
+  s.push({ midi: 57, beat: p + 11.0, beats: 0.45, hand: 'left', fingering: 1 });
 
-  motif(12);
+  motif(p + 12);
   // Final resolution
-  s.push({ midi: 60, beat: 17.5, beats: 0.45, hand: 'right', fingering: 1 });
-  s.push({ midi: 64, beat: 18.0, beats: 0.45, hand: 'right', fingering: 2 });
-  s.push({ midi: 69, beat: 18.5, beats: 0.45, hand: 'right', fingering: 4 });
-  s.push({ midi: 71, beat: 19.0, beats: 0.95, hand: 'right', fingering: 5 });
-  s.push({ midi: 40, beat: 19.0, beats: 0.45, hand: 'left', fingering: 5 });
-  s.push({ midi: 52, beat: 19.5, beats: 0.45, hand: 'left', fingering: 2 });
-  s.push({ midi: 56, beat: 20.0, beats: 0.45, hand: 'left', fingering: 1 });
-  s.push({ midi: 64, beat: 20.5, beats: 0.45, hand: 'right', fingering: 1 });
-  s.push({ midi: 72, beat: 21.0, beats: 0.45, hand: 'right', fingering: 4 });
-  s.push({ midi: 71, beat: 21.5, beats: 0.45, hand: 'right', fingering: 3 });
-  s.push({ midi: 69, beat: 22.0, beats: 1.9, hand: 'right', fingering: 2 });
-  s.push({ midi: 45, beat: 22.0, beats: 1.9, hand: 'left', fingering: 5 });
-  s.push({ midi: 57, beat: 22.0, beats: 1.9, hand: 'left', fingering: 1 });
+  s.push({ midi: 60, beat: p + 17.5, beats: 0.45, hand: 'right', fingering: 1 });
+  s.push({ midi: 64, beat: p + 18.0, beats: 0.45, hand: 'right', fingering: 2 });
+  s.push({ midi: 69, beat: p + 18.5, beats: 0.45, hand: 'right', fingering: 4 });
+  s.push({ midi: 71, beat: p + 19.0, beats: 0.95, hand: 'right', fingering: 5 });
+  s.push({ midi: 40, beat: p + 19.0, beats: 0.45, hand: 'left', fingering: 5 });
+  s.push({ midi: 52, beat: p + 19.5, beats: 0.45, hand: 'left', fingering: 2 });
+  s.push({ midi: 56, beat: p + 20.0, beats: 0.45, hand: 'left', fingering: 1 });
+  s.push({ midi: 64, beat: p + 20.5, beats: 0.45, hand: 'right', fingering: 1 });
+  s.push({ midi: 72, beat: p + 21.0, beats: 0.45, hand: 'right', fingering: 4 });
+  s.push({ midi: 71, beat: p + 21.5, beats: 0.45, hand: 'right', fingering: 3 });
+  s.push({ midi: 69, beat: p + 22.0, beats: 1.9, hand: 'right', fingering: 2 });
+  s.push({ midi: 45, beat: p + 22.0, beats: 1.9, hand: 'left', fingering: 5 });
+  s.push({ midi: 57, beat: p + 22.0, beats: 1.9, hand: 'left', fingering: 1 });
 
   return s;
 }
@@ -219,8 +224,8 @@ export const STARTER_PIECES: Piece[] = [
     id: 'starter-beethoven-elise',
     title: 'Lettre à Élise (Thème)',
     composer: 'Ludwig van Beethoven',
-    bpm: 92,
-    timeSignature: [3, 4],
+    bpm: 80,
+    timeSignature: [3, 8],
     specs: createFurEliseSpecs(),
   }),
   buildStarterPiece({
