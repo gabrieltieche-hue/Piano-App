@@ -60,6 +60,12 @@ import {
   type SessionSummary,
 } from './utils/practiceEngine';
 import {
+  computeMaxNoteDuration,
+  lowerBoundTime,
+  NoteCursor,
+  upperBoundTime,
+} from './utils/noteTimeline';
+import {
   buildKeyboardLayout,
   computeKeyboardRange,
   midiToSolfege,
@@ -195,6 +201,32 @@ export default function App() {
     () => pieces.find((p) => p.id === activePieceId) ?? pieces[0],
     [pieces, activePieceId]
   );
+
+  // Sorted timeline + widest note: every per-frame lookup becomes a binary
+  // search instead of a scan over the whole score (the main source of lag).
+  const sortedNotes = useMemo(() => {
+    const source = activePiece.notes;
+    for (let i = 1; i < source.length; i++) {
+      if (source[i].time < source[i - 1].time) {
+        return [...source].sort((a, b) => a.time - b.time || a.midi - b.midi);
+      }
+    }
+    return source;
+  }, [activePiece.notes]);
+  const maxNoteDuration = useMemo(
+    () => computeMaxNoteDuration(sortedNotes),
+    [sortedNotes]
+  );
+
+  const timelineRef = useRef<{ notes: NoteEvent[]; maxDuration: number }>({
+    notes: [],
+    maxDuration: 0,
+  });
+  timelineRef.current = { notes: sortedNotes, maxDuration: maxNoteDuration };
+
+  const autoCursorRef = useRef(new NoteCursor());
+  const rhythmMissCursorRef = useRef(new NoteCursor());
+  const lastScheduledTimeRef = useRef<number>(-1);
 
   // Keep Lenovo tablet display awake whenever actively practicing or listening
   useWakeLock(
@@ -346,6 +378,9 @@ export default function App() {
       latchedWaitMicMidisRef.current.clear();
       consumedWaitMidisRef.current.clear();
       micAudioInputService.resetTargetTracking();
+      autoCursorRef.current.seek(timelineRef.current.notes, targetTime - 0.02);
+      rhythmMissCursorRef.current.seek(timelineRef.current.notes, targetTime - 0.02);
+      lastScheduledTimeRef.current = targetTime;
 
       if (!preserveLoopSummary) {
         setLastLoopSummary(null);
@@ -819,31 +854,52 @@ export default function App() {
               : 0.34 * Math.max(0.5, tempoScale);
 
           const candidateMidis = new Set<number>();
+          const micNotes = timelineRef.current.notes;
           if (tp.practiceMode === 'wait') {
-            const nextUnmet = tp.activePiece.notes.find(
-              (n) =>
+            const loopStart = tp.loopEnabled ? tp.loopBounds.startTime - 0.01 : 0;
+            const loopEnd = tp.loopEnabled ? tp.loopBounds.endTime - 0.01 : Infinity;
+            let nextUnmetIndex = -1;
+            for (let i = lowerBoundTime(micNotes, loopStart); i < micNotes.length; i++) {
+              const n = micNotes[i];
+              if (n.time >= loopEnd) break;
+              if (
                 isHandActive(n.hand, tp.settings.handMode) &&
-                !satisfiedWaitIdsRef.current.has(n.id) &&
-                n.time >= (tp.loopEnabled ? tp.loopBounds.startTime - 0.01 : 0)
-            );
-            if (nextUnmet && nextUnmet.time <= pb.currentTime + 0.22) {
-              for (const n of tp.activePiece.notes) {
+                !satisfiedWaitIdsRef.current.has(n.id)
+              ) {
+                nextUnmetIndex = i;
+                break;
+              }
+            }
+            if (
+              nextUnmetIndex >= 0 &&
+              micNotes[nextUnmetIndex].time <= pb.currentTime + 0.22
+            ) {
+              const windowEnd = micNotes[nextUnmetIndex].time + lookWindow;
+              for (
+                let i = nextUnmetIndex;
+                i < micNotes.length && micNotes[i].time <= windowEnd;
+                i++
+              ) {
+                const n = micNotes[i];
                 if (
                   isHandActive(n.hand, tp.settings.handMode) &&
-                  !satisfiedWaitIdsRef.current.has(n.id) &&
-                  n.time >= nextUnmet.time &&
-                  n.time <= nextUnmet.time + lookWindow
+                  !satisfiedWaitIdsRef.current.has(n.id)
                 ) {
                   candidateMidis.add(n.midi);
                 }
               }
             }
           } else {
-            for (const n of tp.activePiece.notes) {
+            const windowEnd = pb.currentTime + lookWindow;
+            for (
+              let i = lowerBoundTime(micNotes, pb.currentTime - lookWindow);
+              i < micNotes.length && micNotes[i].time <= windowEnd;
+              i++
+            ) {
+              const n = micNotes[i];
               if (
                 isHandActive(n.hand, tp.settings.handMode) &&
-                !judgedNoteIdsRef.current.has(n.id) &&
-                Math.abs(n.time - pb.currentTime) <= lookWindow
+                !judgedNoteIdsRef.current.has(n.id)
               ) {
                 candidateMidis.add(n.midi);
               }
@@ -981,44 +1037,60 @@ export default function App() {
             0,
             Math.min(0.25, (tp.settings.audioLatencyMs || 0) / 1000)
           );
-          const lookAheadScoreSec =
-            Math.max(0.015, hardwareLatencySec) * Math.max(0.1, tempoScale);
+          const musicalTempo = Math.max(0.1, tempoScale);
+          // Schedule the audio graph ~180 ms ahead on the AudioContext clock.
+          // A late animation frame can no longer make notes disappear: each
+          // note is visited exactly once by the forward cursor.
+          const lookAheadScoreSec = Math.max(
+            0.08,
+            (0.18 + hardwareLatencySec) * musicalTempo
+          );
+          const schedulingNotes = timelineRef.current.notes;
 
-          for (const n of tp.activePiece.notes) {
-            if (
-              n.time >= pb.currentTime - 0.06 &&
-              n.time <= pb.currentTime + lookAheadScoreSec
-            ) {
-              const active = isHandActive(n.hand, tp.settings.handMode);
-              const shouldAutoPlay =
-                (tp.practiceMode === 'listen' && active) ||
-                (tp.practiceMode !== 'listen' &&
-                  !active &&
-                  tp.settings.otherHandAccompaniment &&
-                  tp.settings.handMode !== 'both' &&
-                  !tp.micActive);
-
-              if (shouldAutoPlay && !triggeredListenIdsRef.current.has(n.id)) {
-                triggeredListenIdsRef.current.add(n.id);
-                const vol = active ? 0.9 : tp.settings.otherHandVolume;
-                const delayRealSec = Math.max(
-                  0,
-                  (n.time - pb.currentTime) / Math.max(0.1, tempoScale) - hardwareLatencySec
-                );
-                if (tp.micActive) {
-                  micAudioInputService.notifySynthPlayback(320);
-                }
-                audioEngine.playNote(
-                  `auto-${n.id}`,
-                  n.midi,
-                  n.velocity,
-                  vol,
-                  n.duration / Math.max(0.1, tempoScale),
-                  delayRealSec
-                );
-              }
-            }
+          if (Math.abs(pb.currentTime - lastScheduledTimeRef.current) > 0.35) {
+            autoCursorRef.current.seek(schedulingNotes, pb.currentTime - 0.02);
+            triggeredListenIdsRef.current.clear();
           }
+          lastScheduledTimeRef.current = pb.currentTime;
+
+          const scheduleLimit = pb.currentTime + lookAheadScoreSec;
+          autoCursorRef.current.skipToIfFarBehind(
+            schedulingNotes,
+            scheduleLimit,
+            400
+          );
+
+          autoCursorRef.current.drain(schedulingNotes, scheduleLimit, (n) => {
+            const active = isHandActive(n.hand, tp.settings.handMode);
+            const shouldAutoPlay =
+              (tp.practiceMode === 'listen' && active) ||
+              (tp.practiceMode !== 'listen' &&
+                !active &&
+                tp.settings.otherHandAccompaniment &&
+                tp.settings.handMode !== 'both' &&
+                !tp.micActive);
+
+            if (!shouldAutoPlay) return;
+            if (triggeredListenIdsRef.current.has(n.id)) return;
+            triggeredListenIdsRef.current.add(n.id);
+
+            const vol = active ? 0.9 : tp.settings.otherHandVolume;
+            const delayRealSec = Math.max(
+              0,
+              (n.time - pb.currentTime) / musicalTempo - hardwareLatencySec
+            );
+            if (tp.micActive) {
+              micAudioInputService.notifySynthPlayback(320);
+            }
+            audioEngine.playNote(
+              `auto-${n.id}`,
+              n.midi,
+              n.velocity,
+              vol,
+              n.duration / musicalTempo,
+              delayRealSec
+            );
+          });
 
           // Time-signature accurate Metronome (using beatType via getBeatDurationSec!)
           if (tp.settings.metronomeEnabled) {
@@ -1039,26 +1111,33 @@ export default function App() {
             }
           }
 
-          // Rhythm mode missed-note check
+          // Rhythm mode missed-note check (forward cursor, no full-score scan)
           if (tp.practiceMode === 'rhythm') {
             const missThreshold = 0.30 * Math.max(0.5, tempoScale);
-            for (const n of tp.activePiece.notes) {
-              if (!isHandActive(n.hand, tp.settings.handMode)) continue;
-              if (judgedNoteIdsRef.current.has(n.id)) continue;
-              if (pb.currentTime - n.time > missThreshold) {
-                judgedNoteIdsRef.current.add(n.id);
-                pb.judgments.set(n.id, 'miss');
-                judgmentRecordsRef.current.push({
-                  noteId: n.id,
-                  measure: n.measure,
-                  judgment: 'miss',
-                  deltaMs: 0,
-                });
-                measureErrorsRef.current[n.measure] =
-                  (measureErrorsRef.current[n.measure] || 0) + 1;
-                setMeasureErrors({ ...measureErrorsRef.current });
-              }
-            }
+            const rhythmNotes = timelineRef.current.notes;
+            const missLimit = pb.currentTime - missThreshold;
+            rhythmMissCursorRef.current.skipToIfFarBehind(
+              rhythmNotes,
+              missLimit,
+              400
+            );
+            let errorsChanged = false;
+            rhythmMissCursorRef.current.drain(rhythmNotes, missLimit, (n) => {
+              if (!isHandActive(n.hand, tp.settings.handMode)) return;
+              if (judgedNoteIdsRef.current.has(n.id)) return;
+              judgedNoteIdsRef.current.add(n.id);
+              pb.judgments.set(n.id, 'miss');
+              judgmentRecordsRef.current.push({
+                noteId: n.id,
+                measure: n.measure,
+                judgment: 'miss',
+                deltaMs: 0,
+              });
+              measureErrorsRef.current[n.measure] =
+                (measureErrorsRef.current[n.measure] || 0) + 1;
+              errorsChanged = true;
+            });
+            if (errorsChanged) setMeasureErrors({ ...measureErrorsRef.current });
           }
 
           // Check Loop end or Piece end
@@ -1132,10 +1211,16 @@ export default function App() {
 
         if (pb.isPlaying && tp.practiceMode === 'listen') {
           const lit = new Set<number>(userHeldMidisRef.current);
-          for (const n of tp.activePiece.notes) {
+          const listenNotes = timelineRef.current.notes;
+          const lastIndex = upperBoundTime(listenNotes, pb.currentTime);
+          const firstIndex = lowerBoundTime(
+            listenNotes,
+            pb.currentTime - timelineRef.current.maxDuration
+          );
+          for (let i = firstIndex; i < lastIndex; i++) {
+            const n = listenNotes[i];
             if (
               isHandActive(n.hand, tp.settings.handMode) &&
-              n.time <= pb.currentTime &&
               n.time + n.duration >= pb.currentTime
             ) {
               lit.add(n.midi);
@@ -1274,6 +1359,9 @@ export default function App() {
     consumedWaitMidisRef.current.clear();
     playbackRef.current.satisfiedWaitIds.clear();
     triggeredListenIdsRef.current.clear();
+    autoCursorRef.current.seek(timelineRef.current.notes, next - 0.02);
+    rhythmMissCursorRef.current.seek(timelineRef.current.notes, next - 0.02);
+    lastScheduledTimeRef.current = next;
     setSheetTime(next);
     const mDur = getMeasureDurationSec(activePiece.bpm, activePiece.timeSignature);
     setCurrentMeasure(Math.max(1, Math.floor(next / mDur) + 1));
@@ -1339,8 +1427,10 @@ export default function App() {
     <div
       data-state={isPlaying ? 'playing' : 'paused'}
       data-mode={practiceMode}
-      className="h-dvh w-screen overflow-hidden flex flex-col bg-[#03050B] text-slate-100 select-none relative"
+      className="app-shell h-dvh w-screen overflow-hidden flex flex-col text-slate-100 select-none relative"
     >
+      <div className="app-aurora" aria-hidden />
+
       {/* Sleek Studio Top Toolbar */}
       <TopToolbar
         piece={activePiece}
@@ -1404,7 +1494,7 @@ export default function App() {
       {/* Main Falling Notes / Live Free-Play Stage */}
       <main className="flex-1 min-h-0 relative overflow-hidden">
         <FallingNotesCanvas
-          notes={activePiece.notes}
+          notes={sortedNotes}
           keyboardLayout={keyboardLayout}
           playbackRef={playbackRef}
           canvasDrawCallbackRef={canvasDrawCallbackRef}
@@ -1428,7 +1518,7 @@ export default function App() {
 
         {/* Live Do Ré Mi & Chord Readout in Free-Play or Écoute when playing keys */}
         {livePlayReadout && (
-          <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 px-4 py-1.5 rounded-full bg-[#080D1B]/90 border border-white/15 shadow-xl">
+          <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 px-4 py-1.5 rounded-full glass-pill shadow-2xl">
             <span className="text-xs font-bold text-white font-mono-tabular">
               {livePlayReadout.noteNames}
             </span>
@@ -1445,7 +1535,7 @@ export default function App() {
 
         {/* Visual Metronome Beat Flash Indicator (active especially when Mic mutes audio clicks) */}
         {settings.metronomeEnabled && metronomeVisualBeat && (
-          <div className="pointer-events-none absolute top-3 right-4 z-20 flex items-center gap-2 px-3 py-1 rounded-full bg-[#080D1B]/85 border border-white/10">
+          <div className="pointer-events-none absolute top-3 right-4 z-20 flex items-center gap-2 px-3 py-1 rounded-full glass-pill">
             <span
               className={`w-2.5 h-2.5 rounded-full transition-transform ${
                 metronomeVisualBeat.accent

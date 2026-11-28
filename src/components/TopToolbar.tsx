@@ -60,7 +60,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         <button
           type="button"
           onClick={onLockScreen}
-          className="h-10 px-3.5 rounded-full bg-[#0B1121]/90 border border-white/15 text-slate-200 hover:text-white flex items-center gap-1.5 text-xs font-medium shadow-xl"
+          className="h-10 px-3.5 rounded-full glass-pill text-slate-200 hover:text-white flex items-center gap-1.5 text-xs font-medium shadow-xl"
           aria-label="Verrouiller l'écran"
         >
           <Lock className="w-3.5 h-3.5" />
@@ -69,7 +69,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         <button
           type="button"
           onClick={onToggleCollapse}
-          className="h-10 px-3.5 rounded-full bg-[#0B1121]/90 border border-white/15 text-slate-200 hover:text-white flex items-center gap-1.5 text-xs font-medium shadow-xl"
+          className="h-10 px-3.5 rounded-full glass-pill text-slate-200 hover:text-white flex items-center gap-1.5 text-xs font-medium shadow-xl"
           aria-label="Afficher la barre d'outils"
         >
           <ChevronDown className="w-4 h-4" />
@@ -80,13 +80,19 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   }
 
   return (
-    <header className="w-full h-[54px] px-3 bg-[#060913]/95 border-b border-white/[0.07] flex items-center justify-between gap-2 overflow-x-auto dark-scroll shrink-0">
-      {/* Left: Piece selector + Cable-free Mic / MIDI sensor */}
-      <div className="flex items-center gap-2 min-w-0 shrink-0">
+    <header className="w-full px-3 py-1.5 glass-bar flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 shrink-0">
+      {/* Left: Wordmark + Piece selector + Cable-free Mic / MIDI sensor */}
+      <div className="order-1 flex items-center gap-2 min-w-0 shrink-0">
+        <div className="hidden 2xl:flex items-center gap-1.5 pr-1 select-none shrink-0">
+          <span className="text-[15px] wordmark">midee</span>
+          <span className="w-1.5 h-1.5 rounded-full bg-sky-300 wordmark-dot" />
+        </div>
+
+        <div className="hidden 2xl:block h-5 w-px bg-white/10 shrink-0" />
         <button
           type="button"
           onClick={onOpenLibrary}
-          className="group flex items-center gap-1.5 py-1 pr-1.5 rounded-xl hover:bg-white/[0.06] transition-colors text-left max-w-[180px] 2xl:max-w-[230px]"
+          className="group flex items-center gap-1.5 py-1 px-1.5 rounded-xl hover:bg-white/[0.06] transition-colors text-left max-w-[150px] xl:max-w-[210px] 2xl:max-w-[260px]"
           title="Ouvrir la bibliothèque et importer un morceau"
         >
           <div className="min-w-0">
@@ -122,7 +128,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             title="Configurer l'écoute acoustique sans câble via le micro de votre tablette"
           >
             <Mic className="w-3.5 h-3.5 shrink-0" />
-            <span>
+            <span className="hidden xl:inline">
               {micStatus.active
                 ? micStatus.calibrated
                   ? 'Micro actif · Calibré'
@@ -142,9 +148,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       </div>
 
       {/* Center: Mode & Hands sleek segmented tracks */}
-      <div className="flex items-center gap-2 shrink-0">
+      <div className="order-3 w-full max-w-full justify-center flex flex-wrap items-center gap-1 sm:gap-1.5 xl:gap-2 shrink-0 lg:order-2 lg:w-auto lg:justify-start">
         <div
-          className="flex items-center p-0.5 rounded-full bg-white/[0.04]"
+          className="flex items-center p-0.5 rounded-full bg-black/30 border border-white/[0.06] backdrop-blur-md"
           role="group"
           aria-label="Mode de pratique"
         >
@@ -160,11 +166,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               key={m.id}
               type="button"
               onClick={() => onChangeMode(m.id)}
-              className={`px-2.5 py-1.5 min-h-[32px] rounded-full text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
+              className={`px-1.5 sm:px-2 xl:px-2.5 py-1.5 min-h-[32px] rounded-full text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
                 practiceMode === m.id
                   ? m.id === 'free'
-                    ? 'bg-emerald-400 text-slate-950 shadow-sm'
-                    : 'bg-sky-400 text-slate-950 shadow-sm'
+                    ? 'bg-gradient-to-b from-emerald-300 to-emerald-400 text-slate-950 shadow-[0_0_18px_-2px_rgba(52,211,153,0.6)]'
+                    : 'bg-gradient-to-b from-sky-300 to-sky-400 text-slate-950 shadow-[0_0_18px_-2px_rgba(56,189,248,0.65)]'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
@@ -174,7 +180,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         </div>
 
         <div
-          className="flex items-center p-0.5 rounded-full bg-white/[0.04]"
+          className="flex items-center p-0.5 rounded-full bg-black/30 border border-white/[0.06] backdrop-blur-md"
           role="group"
           aria-label="Sélection des mains"
         >
@@ -189,7 +195,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               key={h.id}
               type="button"
               onClick={() => onChangeHand(h.id)}
-              className={`px-2.5 py-1.5 min-h-[32px] rounded-full text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
+              className={`px-1.5 sm:px-2 xl:px-2.5 py-1.5 min-h-[32px] rounded-full text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
                 handMode === h.id
                   ? h.activeClass
                   : 'text-slate-400 hover:text-white'
@@ -202,7 +208,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       </div>
 
       {/* Right: Clean icon-first workspace actions */}
-      <div className="flex items-center gap-0.5 shrink-0">
+      <div className="order-2 flex items-center gap-0.5 shrink-0 lg:order-3">
         <PWAInstallButton />
 
         <button

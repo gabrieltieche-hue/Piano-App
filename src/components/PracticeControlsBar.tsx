@@ -64,7 +64,7 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
   const isFree = practiceMode === 'free';
 
   return (
-    <div className="w-full h-[52px] px-4 bg-[#070B16]/95 border-t border-white/[0.07] flex items-center justify-between gap-4 overflow-x-auto dark-scroll shrink-0">
+    <div className="w-full px-4 py-1.5 bg-[#070B16]/80 border-t border-white/[0.08] backdrop-blur-xl shadow-[0_-16px_36px_-28px_rgba(0,0,0,0.95)] flex flex-wrap items-center justify-between gap-x-4 gap-y-1 shrink-0">
       {/* Left: Transport OR Free-Play status */}
       <div className="flex items-center gap-2.5 shrink-0">
         {isFree ? (
@@ -140,7 +140,7 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
       {/* Center: Clean Tempo & BPM */}
       {!isFree && (
         <div className="flex items-center gap-3 shrink-0">
-          <div className="hidden sm:flex items-center gap-0.5 bg-white/[0.04] rounded-full p-0.5">
+          <div className="hidden xl:flex items-center gap-0.5 bg-white/[0.04] rounded-full p-0.5">
             {[25, 50, 75, 100].map((pct) => (
               <button
                 key={pct}
@@ -166,7 +166,7 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
               step={5}
               value={tempoPercent}
               onChange={(e) => onChangeTempo(Number(e.target.value))}
-              className="w-24 sm:w-32 accent-sky-400 cursor-pointer"
+              className="w-20 sm:w-28 xl:w-32 accent-sky-400 cursor-pointer"
             />
           </label>
 
@@ -193,7 +193,7 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
             title="Augmente automatiquement de +5 % après chaque boucle réussie"
           >
             <TrendingUp className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">Progression auto</span>
+            <span className="hidden xl:inline">Progression auto</span>
           </button>
         )}
 
@@ -214,7 +214,7 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
             }
           >
             <Drum className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">
+            <span className="hidden xl:inline">
               {micActive ? 'Métronome visuel' : 'Métronome'}
             </span>
           </button>
@@ -227,7 +227,7 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
           title="Régler l'intensité des particules et halos"
         >
           <Sparkles className="w-3.5 h-3.5 text-sky-300" />
-          <span className="hidden lg:inline">{INTENSITY_LABELS[visualIntensity]}</span>
+          <span className="hidden xl:inline">{INTENSITY_LABELS[visualIntensity]}</span>
         </button>
       </div>
     </div>

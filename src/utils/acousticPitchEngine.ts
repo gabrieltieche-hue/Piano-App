@@ -68,17 +68,32 @@ export function computeRms(samples: Float32Array, tailLength = samples.length): 
   return Math.sqrt(sumSq / N);
 }
 
+// Scratch buffers reused between polls: allocating three 8192-sample arrays
+// ~38 times per second created megabytes of garbage per second on tablets.
+let fftScratchRe = new Float32Array(0);
+let fftScratchIm = new Float32Array(0);
+let fftScratchMag = new Float32Array(0);
+
 /**
  * Fast in-place Radix-2 Cooley-Tukey FFT returning normalized magnitude spectrum [0..N/2].
  * Used for real-time polyphonic free-play harmonic comb analysis (<0.4ms for 8192 samples).
+ *
+ * NOTE: the returned array is a shared scratch buffer - copy it if you need to
+ * keep it across calls.
  */
 export function computeMagnitudeSpectrum(
   samples: Float32Array,
   fftSize = 8192
 ): Float32Array {
   const N = Math.min(fftSize, 1 << Math.floor(Math.log2(Math.max(256, samples.length))));
-  const re = new Float32Array(N);
-  const im = new Float32Array(N);
+  if (fftScratchRe.length !== N) {
+    fftScratchRe = new Float32Array(N);
+    fftScratchIm = new Float32Array(N);
+    fftScratchMag = new Float32Array(N >> 1);
+  }
+  const re = fftScratchRe;
+  const im = fftScratchIm;
+  im.fill(0);
 
   const start = samples.length - N;
   const invNMinus1 = 1 / (N - 1);
@@ -131,7 +146,7 @@ export function computeMagnitudeSpectrum(
   }
 
   const halfN = N >> 1;
-  const mag = new Float32Array(halfN);
+  const mag = fftScratchMag;
   const norm = 1 / Math.max(1, N * 0.25);
   for (let i = 0; i < halfN; i++) {
     mag[i] = Math.hypot(re[i], im[i]) * norm;

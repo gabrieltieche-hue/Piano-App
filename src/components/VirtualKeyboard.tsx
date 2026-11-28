@@ -98,11 +98,14 @@ export const VirtualKeyboard: React.FC<VirtualKeyboardProps> = ({
     >
       {/* Classic Grand Piano Crimson Velvet Felt Strip */}
       <div
-        className="w-full h-[4px] shrink-0"
+        className="w-full h-[5px] shrink-0 transition-shadow"
         style={{
           background: sustainDown
-            ? 'linear-gradient(90deg, #D97706 0%, #FBBF24 50%, #D97706 100%)'
-            : 'linear-gradient(180deg, #450A0A 0%, #7F1D1D 55%, #1E0505 100%)',
+            ? 'linear-gradient(90deg, #B45309 0%, #FCD34D 50%, #B45309 100%)'
+            : 'linear-gradient(180deg, #3B0808 0%, #861F1F 55%, #150303 100%)',
+          boxShadow: sustainDown
+            ? '0 0 18px rgba(251, 191, 36, 0.55), inset 0 1px 0 rgba(255,255,255,0.35)'
+            : 'inset 0 1px 0 rgba(255,255,255,0.12), 0 1px 2px rgba(0,0,0,0.8)',
         }}
         aria-label={sustainDown ? 'Pédale de sustain enfoncée' : undefined}
       />
@@ -134,20 +137,20 @@ export const VirtualKeyboard: React.FC<VirtualKeyboardProps> = ({
                 style={{
                   width: `${100 / totalWhite}%`,
                   background: isPressed
-                    ? `linear-gradient(180deg, ${highlight || '#38BDF8'}CC 0%, ${highlight || '#38BDF8'} 100%)`
+                    ? `linear-gradient(180deg, ${highlight || '#38BDF8'}E6 0%, ${highlight || '#38BDF8'} 62%, ${highlight || '#38BDF8'}CC 100%)`
                     : isAttackExpected
-                      ? `linear-gradient(180deg, #E2E8F0 0%, ${highlight}66 100%)`
+                      ? `linear-gradient(180deg, #FFFFFF 0%, #E7EEF8 45%, ${highlight}77 100%)`
                       : isHoldExpected
-                        ? `linear-gradient(180deg, #F1F5F9 0%, ${highlight}28 100%)`
-                        : 'linear-gradient(180deg, #D8DEE9 0%, #F8FAFC 8%, #FFFFFF 88%, #E2E8F0 100%)',
+                        ? `linear-gradient(180deg, #FFFFFF 0%, #F3F7FC 55%, ${highlight}33 100%)`
+                        : 'linear-gradient(180deg, #FFFFFF 0%, #F6F9FE 46%, #E4EBF5 82%, #D3DDEB 100%)',
                   boxShadow:
                     (isPressed || isAttackExpected) &&
                     visualIntensity !== 'minimal' &&
                     highlight
-                      ? `0 0 18px ${highlight}88, inset 0 -4px 8px rgba(0,0,0,0.22)`
-                      : 'inset 0 1px 0 rgba(255,255,255,0.9), inset 0 -5px 8px rgba(15,23,42,0.14)',
+                      ? `0 0 28px ${highlight}99, 0 10px 22px -12px ${highlight}CC, inset 0 -6px 12px rgba(0,0,0,0.28)`
+                      : 'inset 0 1px 0 rgba(255,255,255,0.95), inset 0 -7px 12px rgba(15,23,42,0.13), 0 2px 3px rgba(0,0,0,0.35)',
                 }}
-                className="relative h-full border-r border-slate-900/55 last:border-r-0 rounded-b-[6px] transition-transform duration-75 active:scale-y-[0.985] origin-top flex flex-col justify-end items-center pb-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                className="piano-white-key relative h-full border-r border-slate-900/60 last:border-r-0 rounded-b-[7px] transition-transform duration-75 active:scale-y-[0.985] origin-top flex flex-col justify-end items-center pb-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
               >
                 {isAttackExpected && !isPressed && highlight && (
                   <span
@@ -212,20 +215,20 @@ export const VirtualKeyboard: React.FC<VirtualKeyboardProps> = ({
                 left: `${leftPct}%`,
                 width: `${widthPct}%`,
                 background: isPressed
-                  ? highlight || '#38BDF8'
+                  ? `linear-gradient(180deg, ${highlight || '#38BDF8'}FF 0%, ${highlight || '#38BDF8'} 100%)`
                   : isAttackExpected
-                    ? `linear-gradient(180deg, #1E293B 0%, ${highlight} 100%)`
+                    ? `linear-gradient(180deg, #263449 0%, ${highlight} 100%)`
                     : isHoldExpected
-                      ? `linear-gradient(180deg, #0F172A 0%, ${highlight}88 100%)`
-                      : 'linear-gradient(180deg, #060911 0%, #1B2335 76%, #0D1322 92%, #05070D 100%)',
+                      ? `linear-gradient(180deg, #131C2C 0%, ${highlight}99 100%)`
+                      : 'linear-gradient(180deg, #1C2536 0%, #0B1220 62%, #060A12 90%, #03060C 100%)',
                 boxShadow:
                   (isPressed || isAttackExpected) &&
                   visualIntensity !== 'minimal' &&
                   highlight
-                    ? `0 0 16px ${highlight}AA`
-                    : '0 5px 10px rgba(0,0,0,0.75), inset 0 1px 1px rgba(255,255,255,0.16), inset 0 -4px 4px rgba(0,0,0,0.5)',
+                    ? `0 0 24px ${highlight}CC, 0 8px 16px -6px rgba(0,0,0,0.9)`
+                    : '0 7px 12px -2px rgba(0,0,0,0.85), inset 0 1px 1px rgba(255,255,255,0.2), inset 0 -6px 6px rgba(0,0,0,0.55)',
               }}
-              className="absolute top-0 h-[63%] z-20 rounded-b-[5px] border-x border-b border-black/90 flex flex-col justify-end items-center pb-2 transition-transform duration-75 active:scale-y-[0.98] origin-top focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+              className="piano-black-key absolute top-0 h-[63%] z-20 rounded-b-[6px] border-x border-b border-black/95 flex flex-col justify-end items-center pb-2 transition-transform duration-75 active:scale-y-[0.98] origin-top focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
             >
               {showNoteNamesOnKeys && totalWhite <= 32 && (
                 <span

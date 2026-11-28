@@ -45,11 +45,151 @@
 
 /* Liquid Glass surface utility */
 .liquid-glass {
-  background: rgba(11, 16, 30, 0.88);
-  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: rgba(11, 16, 30, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(18px) saturate(1.35);
+  -webkit-backdrop-filter: blur(18px) saturate(1.35);
 }
 
 .liquid-glass-elevated {
-  background: rgba(12, 18, 34, 0.96);
+  background: rgba(12, 18, 34, 0.9);
   border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(24px) saturate(1.4);
+  -webkit-backdrop-filter: blur(24px) saturate(1.4);
+  box-shadow: 0 24px 60px -24px rgba(0, 0, 0, 0.85);
+}
+
+/* ---------------------------------------------------------------- shell --- */
+
+.app-shell {
+  background-color: #03050b;
+  isolation: isolate;
+  overflow: hidden;
+}
+
+/*
+ * Keep the aurora behind every sibling through the stacking context created by
+ * `isolation: isolate`. Never set `position` on the shell's children here: it
+ * would override Tailwind's `fixed` on dialogs and render modals in flow.
+ */
+.app-aurora {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(48% 42% at 16% -6%, rgba(56, 189, 248, 0.2), transparent 72%),
+    radial-gradient(40% 34% at 88% 2%, rgba(245, 158, 11, 0.13), transparent 70%),
+    radial-gradient(60% 46% at 52% 108%, rgba(59, 130, 246, 0.16), transparent 72%);
+  filter: saturate(1.15);
+  animation: aurora-drift 26s ease-in-out infinite alternate;
+}
+
+@keyframes aurora-drift {
+  0% {
+    transform: translate3d(-2%, -1%, 0) scale(1.04);
+    opacity: 0.95;
+  }
+  50% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(2%, 1.5%, 0) scale(1.1);
+    opacity: 0.9;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-aurora {
+    animation: none;
+  }
+}
+
+/* frosted chrome ------------------------------------------------------- */
+
+.glass-bar {
+  background: linear-gradient(
+    180deg,
+    rgba(12, 18, 32, 0.86) 0%,
+    rgba(7, 11, 21, 0.78) 100%
+  );
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 12px 30px -22px rgba(0, 0, 0, 0.95);
+  backdrop-filter: blur(22px) saturate(1.4);
+  -webkit-backdrop-filter: blur(22px) saturate(1.4);
+}
+
+.glass-pill {
+  background: rgba(12, 18, 32, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(16px) saturate(1.3);
+  -webkit-backdrop-filter: blur(16px) saturate(1.3);
+}
+
+.wordmark {
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  background: linear-gradient(100deg, #e0f2fe 0%, #7dd3fc 45%, #fbbf24 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.wordmark-dot {
+  box-shadow: 0 0 12px rgba(125, 211, 252, 0.9);
+}
+
+.segment-active {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.06));
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 6px 16px -8px rgba(0, 0, 0, 0.9);
+}
+
+/* Hidden scrollbars for horizontal control rails ---------------------- */
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
+}
+
+/* Ivory keybed --------------------------------------------------------- */
+
+.piano-white-key::after {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 38%;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.92) 0%,
+    rgba(255, 255, 255, 0.28) 55%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  border-radius: 0 0 5px 5px;
+  pointer-events: none;
+}
+
+.piano-black-key::after {
+  content: '';
+  position: absolute;
+  inset: 1px 1px auto 1px;
+  height: 42%;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.3) 0%,
+    rgba(255, 255, 255, 0.07) 42%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  border-radius: 0 0 4px 4px;
+  pointer-events: none;
+}
+
+.piano-white-key > span,
+.piano-black-key > span {
+  position: relative;
+  z-index: 1;
 }

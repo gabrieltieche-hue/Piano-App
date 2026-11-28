@@ -63,7 +63,7 @@ export const MeasureTimeline: React.FC<MeasureTimelineProps> = ({
   };
 
   return (
-    <div className="w-full h-[36px] px-4 bg-[#070B16]/85 border-b border-white/[0.05] flex items-center gap-3 overflow-x-auto dark-scroll shrink-0">
+    <div className="w-full h-[36px] px-4 bg-[#070B16]/85 border-b border-white/[0.05] flex items-center gap-3 shrink-0">
       {/* Minimal loop controls */}
       <div className="flex items-center gap-1 shrink-0">
         <button
@@ -78,7 +78,7 @@ export const MeasureTimeline: React.FC<MeasureTimelineProps> = ({
           title="Activer ou désactiver la boucle A-B"
         >
           <Repeat className="w-3 h-3" />
-          <span className="font-mono-tabular">
+          <span className="font-mono-tabular hidden sm:inline">
             Boucle M{loopStartMeasure}→{loopEndMeasure}
           </span>
         </button>
@@ -90,7 +90,7 @@ export const MeasureTimeline: React.FC<MeasureTimelineProps> = ({
           title="Isoler la mesure 1 en boucle"
         >
           <RotateCcw className="w-3 h-3 text-sky-400" />
-          M1 → 1
+          <span className="hidden sm:inline">M1 → 1</span>
         </button>
 
         <button
@@ -101,7 +101,7 @@ export const MeasureTimeline: React.FC<MeasureTimelineProps> = ({
           title="Élargir la boucle d'une mesure"
         >
           <Plus className="w-3 h-3 text-emerald-400" />
-          1 mesure
+          <span className="hidden sm:inline">1 mesure</span>
         </button>
 
         <button
@@ -111,7 +111,7 @@ export const MeasureTimeline: React.FC<MeasureTimelineProps> = ({
           className="flex items-center gap-0.5 px-2 py-1 rounded-full text-[11px] font-medium text-slate-400 hover:text-white hover:bg-white/[0.05] disabled:opacity-35 transition-colors whitespace-nowrap shrink-0"
           title="Passer à la mesure suivante"
         >
-          Suivante
+          <span className="hidden sm:inline">Suivante</span>
           <ChevronRight className="w-3 h-3" />
         </button>
       </div>
@@ -119,7 +119,7 @@ export const MeasureTimeline: React.FC<MeasureTimelineProps> = ({
       <div className="h-3.5 w-px bg-white/10 shrink-0" />
 
       {/* Clean horizontal measure scrubber */}
-      <div className="flex items-center gap-1 flex-1 min-w-0">
+      <div className="flex items-center gap-1 flex-1 min-w-0 overflow-x-auto no-scrollbar">
         {measures.map((m) => {
           const isCurrent = m === currentMeasure;
           const inLoop = loopEnabled && m >= loopStartMeasure && m <= loopEndMeasure;

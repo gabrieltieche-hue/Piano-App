@@ -7,6 +7,7 @@ import type {
   RhythmJudgment,
   VisualIntensity,
 } from '../types/music';
+import { lowerBoundTime, upperBoundTime } from '../utils/noteTimeline';
 import { getBeatDurationSec, getMeasureDurationSec } from '../utils/practiceEngine';
 import {
   isBlackKey,
@@ -98,6 +99,7 @@ export const FallingNotesCanvas: React.FC<FallingNotesCanvasProps> = ({
   const particlesRef = useRef<Particle[]>([]);
   const triggeredImpactIdsRef = useRef<Set<string>>(new Set());
   const triggeredLiveIdsRef = useRef<Set<string>>(new Set());
+  const noteTimingRef = useRef<{ maxDuration: number }>({ maxDuration: 0 });
   const lastTimeRef = useRef<number>(0);
   const lastFrameMsRef = useRef<number>(performance.now());
   const drawOnceRef = useRef<(nowMs: number) => void>(() => {});
@@ -137,6 +139,13 @@ export const FallingNotesCanvas: React.FC<FallingNotesCanvasProps> = ({
     loopStartTime,
     loopEndTime,
   };
+
+  // Widest note duration, so the visible slice can be found with a binary search.
+  useEffect(() => {
+    let max = 0;
+    for (const n of notes) if (n.duration > max) max = n.duration;
+    noteTimingRef.current.maxDuration = max;
+  }, [notes]);
 
   const dragStateRef = useRef<{ active: boolean; lastY: number }>({
     active: false,
@@ -197,20 +206,47 @@ export const FallingNotesCanvas: React.FC<FallingNotesCanvasProps> = ({
       ctx.save();
       ctx.scale(dpr, dpr);
 
-      // 1. Deep midnight anti-glare background
+      // 1. Deep midnight stage with soft aurora bloom
       const bgGrad = ctx.createLinearGradient(0, 0, 0, height);
-      bgGrad.addColorStop(0, '#03050B');
-      bgGrad.addColorStop(0.65, '#060A16');
-      bgGrad.addColorStop(1, '#0B1326');
+      bgGrad.addColorStop(0, '#04060D');
+      bgGrad.addColorStop(0.55, '#070B16');
+      bgGrad.addColorStop(1, '#0A1020');
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, width, height);
 
       if (p.visualIntensity !== 'minimal') {
-        const horizonGrad = ctx.createLinearGradient(0, height - 70, 0, height);
+        const bloomA = ctx.createRadialGradient(
+          width * 0.24,
+          height * 0.02,
+          0,
+          width * 0.24,
+          height * 0.02,
+          Math.max(width, height) * 0.7
+        );
+        bloomA.addColorStop(0, 'rgba(56, 189, 248, 0.13)');
+        bloomA.addColorStop(0.5, 'rgba(56, 189, 248, 0.035)');
+        bloomA.addColorStop(1, 'rgba(56, 189, 248, 0)');
+        ctx.fillStyle = bloomA;
+        ctx.fillRect(0, 0, width, height);
+
+        const bloomB = ctx.createRadialGradient(
+          width * 0.82,
+          height * 0.12,
+          0,
+          width * 0.82,
+          height * 0.12,
+          Math.max(width, height) * 0.55
+        );
+        bloomB.addColorStop(0, 'rgba(245, 158, 11, 0.09)');
+        bloomB.addColorStop(1, 'rgba(245, 158, 11, 0)');
+        ctx.fillStyle = bloomB;
+        ctx.fillRect(0, 0, width, height);
+
+        const horizonGrad = ctx.createLinearGradient(0, height - 90, 0, height);
         horizonGrad.addColorStop(0, 'rgba(56, 189, 248, 0)');
-        horizonGrad.addColorStop(1, 'rgba(56, 189, 248, 0.06)');
+        horizonGrad.addColorStop(1, 'rgba(56, 189, 248, 0.07)');
         ctx.fillStyle = horizonGrad;
-        ctx.fillRect(0, height - 70, width, 70);
+        ctx.fillRect(0, height - 90, width, 90);
       }
 
       const whiteKeyWidth = width / p.keyboardLayout.totalWhiteKeys;
@@ -315,13 +351,20 @@ export const FallingNotesCanvas: React.FC<FallingNotesCanvasProps> = ({
         }
       }
 
-      // 6. Falling Score Notes (skipped in Free Play mode)
+      // 6. Falling Score Notes (only the on-screen slice is visited)
       if (p.practiceMode !== 'free') {
-        for (const note of p.notes) {
+        const firstVisibleIndex = lowerBoundTime(
+          p.notes,
+          currentTime - 0.05 - noteTimingRef.current.maxDuration
+        );
+        const lastVisibleIndex = upperBoundTime(
+          p.notes,
+          currentTime + visibleWindowSec
+        );
+        for (let noteIndex = firstVisibleIndex; noteIndex < lastVisibleIndex; noteIndex++) {
+          const note = p.notes[noteIndex];
           const noteEnd = note.time + note.duration;
-          if (noteEnd < currentTime - 0.05 || note.time > currentTime + visibleWindowSec) {
-            continue;
-          }
+          if (noteEnd < currentTime - 0.05) continue;
 
           const keyGeom = keyMap.get(note.midi);
           if (!keyGeom) continue;
@@ -396,14 +439,36 @@ export const FallingNotesCanvas: React.FC<FallingNotesCanvasProps> = ({
             ctx.fill();
           }
 
+          // Soft bloom as the bar approaches the keyboard (midee-style glow)
+          const nearStrike = clampedBottomY > hitLineY - 190;
+          if (isActiveHand && nearStrike && p.visualIntensity === 'full') {
+            const bloom = ctx.createLinearGradient(nx, ny, nx, ny + nh);
+            bloom.addColorStop(0, hexToRgba(baseColor, 0));
+            bloom.addColorStop(0.7, hexToRgba(baseColor, 0.14));
+            bloom.addColorStop(1, hexToRgba(baseColor, 0.3));
+            ctx.fillStyle = bloom;
+            ctx.beginPath();
+            ctx.roundRect(nx - 2.5, ny - 2.5, nw + 5, nh + 5, radius + 2.5);
+            ctx.fill();
+          }
+
           const noteGrad = ctx.createLinearGradient(nx, ny, nx, ny + nh);
-          noteGrad.addColorStop(0, hexToRgba(baseColor, opacity * 0.85));
-          noteGrad.addColorStop(0.5, hexToRgba(baseColor, opacity));
-          noteGrad.addColorStop(1, hexToRgba(baseColor, Math.min(1, opacity * 1.05)));
+          noteGrad.addColorStop(0, hexToRgba(baseColor, Math.min(1, opacity * 0.7)));
+          noteGrad.addColorStop(0.18, hexToRgba(baseColor, Math.min(1, opacity * 1.02)));
+          noteGrad.addColorStop(0.82, hexToRgba(baseColor, opacity));
+          noteGrad.addColorStop(1, hexToRgba(baseColor, Math.min(1, opacity * 0.75)));
           ctx.fillStyle = noteGrad;
           ctx.beginPath();
           ctx.roundRect(nx, ny, nw, nh, radius);
           ctx.fill();
+
+          // Glassy top highlight
+          if (nw >= 6 && nh >= 10) {
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+            ctx.beginPath();
+            ctx.roundRect(nx + 1.5, ny + 1.5, nw - 3, Math.min(2.5, nh * 0.2), 1.5);
+            ctx.fill();
+          }
 
           // Distinct dashed pulse indicator if note must be held (not re-struck)
           if (isWaitHoldExpected) {
@@ -548,12 +613,19 @@ export const FallingNotesCanvas: React.FC<FallingNotesCanvasProps> = ({
       }
 
       // 8. Luminous strike line above keyboard
+      if (p.visualIntensity !== 'minimal') {
+        const glowBand = ctx.createLinearGradient(0, height - 26, 0, height);
+        glowBand.addColorStop(0, 'rgba(125, 211, 252, 0)');
+        glowBand.addColorStop(1, 'rgba(125, 211, 252, 0.16)');
+        ctx.fillStyle = glowBand;
+        ctx.fillRect(0, height - 26, width, 26);
+      }
       const lineGrad = ctx.createLinearGradient(0, 0, width, 0);
-      lineGrad.addColorStop(0, 'rgba(56, 189, 248, 0.15)');
-      lineGrad.addColorStop(0.5, 'rgba(125, 211, 252, 0.65)');
-      lineGrad.addColorStop(1, 'rgba(245, 158, 11, 0.25)');
+      lineGrad.addColorStop(0, 'rgba(56, 189, 248, 0.12)');
+      lineGrad.addColorStop(0.5, 'rgba(186, 230, 253, 0.85)');
+      lineGrad.addColorStop(1, 'rgba(245, 158, 11, 0.28)');
       ctx.fillStyle = lineGrad;
-      ctx.fillRect(0, height - 3, width, 3);
+      ctx.fillRect(0, height - 2.5, width, 2.5);
 
       ctx.restore();
     };
