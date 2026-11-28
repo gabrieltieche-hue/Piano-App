@@ -76,9 +76,18 @@ export class NeuralPitchDetector {
   private modelInfos: readonly ModelInfo[] | null = null;
   private error: string | null = null;
   private failureHandler: ((message: string) => void) | null = null;
+  private evidenceProvider: ((midi: number) => boolean) | null = null;
 
   public setFailureHandler(handler: ((message: string) => void) | null): void {
     this.failureHandler = handler;
+  }
+
+  /**
+   * Physical check applied to each new key (energy floor, real fundamental).
+   * The model alone can name a note from a breath of air; this closes that gap.
+   */
+  public setEvidenceProvider(provider: ((midi: number) => boolean) | null): void {
+    this.evidenceProvider = provider;
   }
 
   public async start(
@@ -255,6 +264,7 @@ export class NeuralPitchDetector {
     const batch = this.tracker.update({
       atMs,
       notes: notes.map((note) => ({ midi: note.midi, prob: note.prob })),
+      accept: this.evidenceProvider ?? undefined,
     });
 
     for (const event of batch.onsets) {

@@ -23,6 +23,12 @@ export interface KeyFrame {
   atMs: number;
   /** Keys currently above the detector's own hysteresis, with their probability. */
   notes: KeyProbability[];
+  /**
+   * Physical check for a *new* key, run once when it is about to sound:
+   * enough energy in the room, a real fundamental at that pitch. A vetoed
+   * candidate never sounds and is retried on the next frame.
+   */
+  accept?: (midi: number) => boolean;
 }
 
 export interface NoteEvent {
@@ -40,20 +46,25 @@ export interface NoteEventBatch {
 export interface NoteEventTrackerOptions {
   acceptProb?: number;
   releaseFrames?: number;
-  reattackMinGapMs?: number;
   maxHoldMs?: number;
   confirmFrames?: number;
+  releaseCooldownMs?: number;
 }
 
 export const DEFAULT_TRACKER_OPTIONS = {
   acceptProb: 0.6,
-  releaseFrames: 2,
-  reattackMinGapMs: 165,
+  // 3 frames (~36 ms): a single uncertain frame from a decaying note must not
+  // release it, otherwise the return of the key shows up as a second note.
+  releaseFrames: 3,
   // Piano notes ring for seconds; a shorter cap cut real sustained chords.
   maxHoldMs: 10000,
   // ~12 ms per frame at 86 frames/s: two frames add one frame of *display*
   // latency but keep the onset timestamp of the first frame.
   confirmFrames: 2,
+  // A transient at note-off (damper thump, knock, cable click) can make the
+  // model re-hear the notes that just stopped. 100 ms is far shorter than any
+  // deliberate repeat, but longer than that ringing artefact.
+  releaseCooldownMs: 100,
 };
 
 const MIN_MIDI = 21;
@@ -86,9 +97,11 @@ export class NoteEventTracker {
   private readonly active = new Map<number, ActiveKey>();
   private acceptProb: number;
   private readonly releaseFrames: number;
-  private readonly reattackMinGapMs: number;
   private readonly maxHoldMs: number;
   private readonly confirmFrames: number;
+  private readonly releaseCooldownMs: number;
+  private readonly lastReleaseAt = new Map<number, number>();
+  private readonly suppressed = new Set<number>();
 
   constructor(options: NoteEventTrackerOptions = {}) {
     this.acceptProb = clamp(
@@ -100,10 +113,6 @@ export class NoteEventTracker {
       1,
       Math.round(options.releaseFrames ?? DEFAULT_TRACKER_OPTIONS.releaseFrames)
     );
-    this.reattackMinGapMs = Math.max(
-      40,
-      options.reattackMinGapMs ?? DEFAULT_TRACKER_OPTIONS.reattackMinGapMs
-    );
     this.maxHoldMs = Math.max(
       500,
       options.maxHoldMs ?? DEFAULT_TRACKER_OPTIONS.maxHoldMs
@@ -111,6 +120,10 @@ export class NoteEventTracker {
     this.confirmFrames = Math.max(
       1,
       Math.round(options.confirmFrames ?? DEFAULT_TRACKER_OPTIONS.confirmFrames)
+    );
+    this.releaseCooldownMs = Math.max(
+      0,
+      options.releaseCooldownMs ?? DEFAULT_TRACKER_OPTIONS.releaseCooldownMs
     );
   }
 
@@ -163,6 +176,7 @@ export class NoteEventTracker {
         const heldTooLong = frame.atMs - info.onsetMs >= this.maxHoldMs;
         if (info.missFrames >= this.releaseFrames || heldTooLong) {
           this.active.delete(midi);
+          this.lastReleaseAt.set(midi, frame.atMs);
           releases.push({ midi, atMs: frame.atMs, prob: 0 });
         }
         continue;
@@ -177,7 +191,20 @@ export class NoteEventTracker {
           // Judge the gate on the best probability of the window: a soft
           // attack that starts below 0.75 but reaches it one frame later is
           // still a real note, and still gets its first-frame timestamp.
-          if (info.lastProb >= this.acceptProb) {
+          const releasedAt = this.lastReleaseAt.get(midi);
+          const tooSoon =
+            releasedAt !== undefined &&
+            frame.atMs - releasedAt < this.releaseCooldownMs;
+
+          if (tooSoon) {
+            // Same physical note still ringing: suppress it until the model
+            // drops the key, so it cannot come back a frame later.
+            this.suppressed.add(midi);
+            this.active.delete(midi);
+          } else if (
+            info.lastProb >= this.acceptProb &&
+            this.isAccepted(frame, midi)
+          ) {
             info.confirmed = true;
             onsets.push({ midi, atMs: info.onsetMs, prob: info.lastProb });
           } else {
@@ -189,27 +216,23 @@ export class NoteEventTracker {
 
       if (heldMs >= this.maxHoldMs) {
         this.active.delete(midi);
+        this.lastReleaseAt.set(midi, frame.atMs);
         releases.push({ midi, atMs: frame.atMs, prob });
         continue;
       }
 
-      // The model briefly dropped the key (single uncertain frame): the same
-      // physical key struck again, so this is a fresh attack, not a new note.
-      const wasMissing = info.missFrames > 0;
-      if (wasMissing && heldMs >= this.reattackMinGapMs) {
-        onsets.push({ midi, atMs: frame.atMs, prob });
-        info.onsetMs = frame.atMs;
-      }
-
+      // A key that dropped for a single frame and came back is still the same
+      // physical note: it must not sound a second time. Only a full release
+      // (releaseFrames missed frames) ends it; a later strike starts fresh.
       info.missFrames = 0;
       info.lastProb = prob;
     }
 
     for (const [midi, prob] of probs) {
-      if (this.active.has(midi)) continue;
+      if (this.active.has(midi) || this.suppressed.has(midi)) continue;
 
       if (this.confirmFrames <= 1) {
-        if (prob < this.acceptProb) continue;
+        if (prob < this.acceptProb || !this.isAccepted(frame, midi)) continue;
         this.active.set(midi, {
           onsetMs: frame.atMs,
           lastProb: prob,
@@ -233,6 +256,15 @@ export class NoteEventTracker {
       });
     }
 
+    // A suppressed key is forgotten as soon as the model stops reporting it:
+    // the next deliberate strike starts from a clean slate.
+    for (const midi of this.suppressed) {
+      if (!probs.has(midi)) this.suppressed.delete(midi);
+    }
+    for (const [midi, atMs] of this.lastReleaseAt) {
+      if (frame.atMs - atMs > 2000) this.lastReleaseAt.delete(midi);
+    }
+
     onsets.sort((a, b) => a.midi - b.midi);
     releases.sort((a, b) => a.midi - b.midi);
 
@@ -243,6 +275,10 @@ export class NoteEventTracker {
     };
   }
 
+  private isAccepted(frame: KeyFrame, midi: number): boolean {
+    return frame.accept ? frame.accept(midi) : true;
+  }
+
   /** Releases everything currently sounding (microphone stop, synth masking). */
   public flush(atMs: number): NoteEvent[] {
     const releases = this.getActiveMidis().map((midi) => ({
@@ -251,6 +287,7 @@ export class NoteEventTracker {
       prob: 0,
     }));
     this.active.clear();
+    this.suppressed.clear();
     return releases;
   }
 }

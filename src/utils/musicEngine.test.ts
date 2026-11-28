@@ -27,6 +27,7 @@ import {
   detectChromaticNoteFromAudio,
   detectExpectedNotesFromAudio,
   detectPolyphonicFreeNotesFromAudio,
+  hasPhysicalEvidenceForNote,
   identifyChordFrench,
   midiToFrequency,
 } from './acousticPitchEngine';
@@ -691,3 +692,51 @@ test('OMR avoids duplicating middle Do4 between close Treble/Bass staves and pre
   assert.equal(res.piece.notes.some((n) => n.midi === 77), true);
 });
 
+
+test('physical evidence refuses octave ghosts and inaudible noise but keeps real octaves', () => {
+  const sampleRate = 48000;
+  const N = 8192;
+  const tone = (partials: Array<[number, number]>) => {
+    const buffer = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      const t = i / sampleRate;
+      for (const [freq, amp] of partials) {
+        buffer[i] += amp * Math.sin(2 * Math.PI * freq * t);
+      }
+    }
+    return buffer;
+  };
+
+  const do4 = midiToFrequency(60);
+  const realDo4 = tone([
+    [do4, 0.12],
+    [do4 * 2, 0.06],
+    [do4 * 3, 0.03],
+  ]);
+  assert.equal(hasPhysicalEvidenceForNote(realDo4, sampleRate, 60, 0.008), true);
+  // Same signal, candidate one octave below: no energy at its own fundamental.
+  assert.equal(hasPhysicalEvidenceForNote(realDo4, sampleRate, 48, 0.008), false);
+
+  // A real octave C4 + C5 must keep both notes.
+  const realOctave = tone([
+    [do4, 0.12],
+    [do4 * 2, 0.1],
+    [do4 * 4, 0.03],
+  ]);
+  assert.equal(hasPhysicalEvidenceForNote(realOctave, sampleRate, 60, 0.008), true);
+  assert.equal(hasPhysicalEvidenceForNote(realOctave, sampleRate, 72, 0.008), true);
+
+  // Nearly inaudible noise: no physical evidence.
+  const quiet = new Float32Array(N);
+  for (let i = 0; i < N; i++) quiet[i] = (i % 7 === 0 ? 1 : -1) * 0.0004;
+  assert.equal(hasPhysicalEvidenceForNote(quiet, sampleRate, 60, 0.008), false);
+
+  // High register: a real peak passes, a neighbouring semitone does not.
+  const do7 = midiToFrequency(96);
+  const realDo7 = tone([
+    [do7, 0.2],
+    [do7 * 2, 0.05],
+  ]);
+  assert.equal(hasPhysicalEvidenceForNote(realDo7, sampleRate, 96, 0.008), true);
+  assert.equal(hasPhysicalEvidenceForNote(realDo7, sampleRate, 97, 0.008), false);
+});

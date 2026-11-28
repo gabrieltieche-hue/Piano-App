@@ -6,9 +6,14 @@ import {
   type KeyFrame,
 } from './noteEventTracker';
 
-const frame = (atMs: number, notes: Array<[number, number]>): KeyFrame => ({
+const frame = (
+  atMs: number,
+  notes: Array<[number, number]>,
+  accept?: (midi: number) => boolean
+): KeyFrame => ({
   atMs,
   notes: notes.map(([midi, prob]) => ({ midi, prob })),
+  accept,
 });
 
 test('sensitivity sits at 0.75 at 1× and spans 0.60 .. 0.85', () => {
@@ -108,18 +113,42 @@ test('a held key dipping under the gate does not re-attack', () => {
   assert.deepEqual(later.activeMidis, [60]);
 });
 
-test('a one-frame dropout on a held key is a re-attack, not a release', () => {
-  const tracker = new NoteEventTracker({
-    releaseFrames: 3,
-    reattackMinGapMs: 160,
-  });
+test('a one-frame dropout never duplicates a ringing key', () => {
+  const tracker = new NoteEventTracker({ releaseFrames: 3 });
   tracker.update(frame(1000, [[60, 0.9]]));
   tracker.update(frame(1012, [[60, 0.9]]));
   tracker.update(frame(1200, []));
 
   const back = tracker.update(frame(1212, [[60, 0.88]]));
   assert.deepEqual(back.releases, []);
-  assert.deepEqual(back.onsets.map((event) => event.midi), [60]);
+  assert.deepEqual(back.onsets, []);
+  assert.deepEqual(back.activeMidis, [60]);
+});
+
+test('physical evidence can veto a new key', () => {
+  const tracker = new NoteEventTracker({ confirmFrames: 2 });
+  const accept = (midi: number) => midi === 60;
+
+  tracker.update(frame(1000, [[60, 0.9], [76, 0.9]], accept));
+  const confirmed = tracker.update(frame(1012, [[60, 0.9], [76, 0.9]], accept));
+
+  assert.deepEqual(confirmed.onsets.map((event) => event.midi), [60]);
+  assert.deepEqual(confirmed.activeMidis, [60]);
+});
+
+test('evidence is not re-checked on a held key', () => {
+  const tracker = new NoteEventTracker({ confirmFrames: 2 });
+  let allowed = true;
+  const accept = () => allowed;
+
+  tracker.update(frame(1000, [[64, 0.9]], accept));
+  tracker.update(frame(1012, [[64, 0.9]], accept));
+  allowed = false;
+
+  const held = tracker.update(frame(1024, [[64, 0.9]], accept));
+  assert.deepEqual(held.onsets, []);
+  assert.deepEqual(held.releases, []);
+  assert.deepEqual(held.activeMidis, [64]);
 });
 
 test('a key that never decays is force-released at maxHoldMs', () => {
@@ -146,4 +175,23 @@ test('flush releases every sounding key exactly once', () => {
   );
   assert.deepEqual(tracker.getActiveMidis(), []);
   assert.deepEqual(tracker.flush(1200), []);
+});
+
+test('a note re-heard right after its release is not duplicated', () => {
+  const tracker = new NoteEventTracker({ releaseFrames: 1, releaseCooldownMs: 100 });
+  tracker.update(frame(1000, [[60, 0.9]]));
+  tracker.update(frame(1012, [[60, 0.9]]));
+  tracker.update(frame(1100, []));
+
+  // A damper thump / knock re-triggers the same pitch 60 ms later.
+  tracker.update(frame(1160, [[60, 0.85]]));
+  const ghost = tracker.update(frame(1172, [[60, 0.85]]));
+  assert.deepEqual(ghost.onsets, []);
+  assert.deepEqual(ghost.activeMidis, []);
+
+  // The model drops the key; a deliberate strike well after the cooldown works.
+  tracker.update(frame(1200, []));
+  tracker.update(frame(1400, [[60, 0.9]]));
+  const real = tracker.update(frame(1412, [[60, 0.9]]));
+  assert.deepEqual(real.onsets.map((event) => event.midi), [60]);
 });

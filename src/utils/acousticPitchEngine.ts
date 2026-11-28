@@ -57,6 +57,66 @@ export function goertzelMagnitude(
   return Math.sqrt(power) / Math.max(1, N * 0.25);
 }
 
+/**
+ * Physical plausibility of a note the neural model just proposed.
+ *
+ * A trained detector recognises piano *timbre*, so it can name a note from a
+ * breath of air, and it can mistake the strong second partial of a note for
+ * the note an octave below. Both are refused here from the raw signal:
+ *  - a real strike has energy well above the measured room noise,
+ *  - a real note has a fundamental at its own pitch, not only harmonics.
+ * Held keys are never re-checked, so a decaying note is not cut off.
+ */
+export function hasPhysicalEvidenceForNote(
+  samples: Float32Array,
+  sampleRate: number,
+  midi: number,
+  minimumRms: number
+): boolean {
+  const rms = computeRms(samples, Math.min(samples.length, 2048));
+  // Below the calibrated floor the room is silent: nothing may sound.
+  if (rms < Math.max(0.0015, minimumRms)) return false;
+
+  // Below A2 the microphone rolls off and piano fundamentals are genuinely
+  // weaker than their harmonics: the spectrum cannot arbitrate there.
+  if (midi < 45) return true;
+
+  const f0 = midiToFrequency(midi);
+  if (f0 * 3 >= sampleRate * 0.45) return true;
+
+  const fundamental = goertzelMagnitude(samples, sampleRate, f0, samples.length);
+  const second = goertzelMagnitude(samples, sampleRate, f0 * 2, samples.length);
+  const third = goertzelMagnitude(samples, sampleRate, f0 * 3, samples.length);
+  const harmonics = Math.max(second, third);
+
+  // Nothing at all at that pitch (silence, or a note further away than the
+  // neighbouring semitones): not a note.
+  if (fundamental < Math.max(0.0015, rms * 0.04)) return false;
+
+  // A sub-octave ghost has energy at 2f0/3f0 but almost none at its own f0.
+  if (harmonics > 0 && fundamental < harmonics * 0.12) return false;
+
+  // Highest octave: a real string has a sharp fundamental peak, while a click
+  // or a voice spreads its energy across the neighbouring semitones.
+  if (midi >= 84) {
+    const below = goertzelMagnitude(
+      samples,
+      sampleRate,
+      f0 * Math.pow(2, -2 / 12),
+      samples.length
+    );
+    const above = goertzelMagnitude(
+      samples,
+      sampleRate,
+      f0 * Math.pow(2, 2 / 12),
+      samples.length
+    );
+    if (fundamental < Math.max(below, above) * 1.35) return false;
+  }
+
+  return true;
+}
+
 export function computeRms(samples: Float32Array, tailLength = samples.length): number {
   const N = Math.min(samples.length, Math.max(1, tailLength));
   if (N === 0) return 0;

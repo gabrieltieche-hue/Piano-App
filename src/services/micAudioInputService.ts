@@ -5,6 +5,7 @@ import {
   DEFAULT_CALIBRATION,
   detectExpectedNotesFromAudio,
   detectPolyphonicFreeNotesFromAudio,
+  hasPhysicalEvidenceForNote,
   type CalibrationProfile,
   type FreePlayTrackerState,
 } from '../utils/acousticPitchEngine';
@@ -98,6 +99,7 @@ class MicAudioInputService {
   private sampleRate = 48000;
   private lastLevelAtMs = 0;
   private cachedLevel = 0;
+  private silenceSinceMs = 0;
 
   private readonly neural = new NeuralPitchDetector();
   private neuralActive = false;
@@ -283,16 +285,19 @@ class MicAudioInputService {
 
       // The stream is already open, so the neural engine can reuse it instead
       // of prompting again. If anything about it fails, the DSP keeps working.
+      this.neural.setEvidenceProvider((midi) => this.acceptNeuralNote(midi));
       const neuralResult = await this.neural.start(
         stream,
         this.calibration.sensitivity
       );
+      if (!neuralResult.ok) this.neural.setEvidenceProvider(null);
       this.neuralActive = neuralResult.ok;
       this.fallbackReason = neuralResult.ok ? null : neuralResult.error;
       this.lastLevelAtMs = 0;
-      // The neural engine only needs the RMS for the VU meter: a 2048-sample
-      // window is plenty, and the DSP fallback restores 8192 if it takes over.
-      this.configureAnalyser(neuralResult.ok ? 2048 : 8192);
+      // 8192 samples (170 ms) give the physical check enough frequency
+      // resolution to separate a fundamental from its octave. The VU meter
+      // still only reads the trailing 2048 samples, so this costs nothing.
+      this.configureAnalyser(8192);
 
       try {
         if (localStorage.getItem(CALIBRATION_STORAGE_KEY)) {
@@ -326,6 +331,7 @@ class MicAudioInputService {
   }
 
   public stop(): void {
+    this.neural.setEvidenceProvider(null);
     this.neural.stop();
     this.neuralActive = false;
     this.detectionActive = true;
@@ -351,6 +357,7 @@ class MicAudioInputService {
     this.active = false;
     this.lastLevelAtMs = 0;
     this.cachedLevel = 0;
+    this.silenceSinceMs = 0;
     this.previousEnergies.clear();
     this.lastTriggerTimesMs.clear();
     this.freeTracker = createFreePlayTrackerState();
@@ -494,6 +501,27 @@ class MicAudioInputService {
       const rms = this.sampleLevelThrottled(nowMs);
       this.lastLiveLevel = Math.min(1, rms / peakRef);
 
+      // The model's per-key hysteresis can keep a key on from room noise or
+      // from a harmonic after the note is gone, which left keys lit for up to
+      // maxHoldMs. If the room is actually silent, nothing may stay sounding.
+      const releaseFloor = this.neuralSilenceFloor();
+      if (rms < releaseFloor) {
+        if (!this.silenceSinceMs) this.silenceSinceMs = nowMs;
+        if (nowMs - this.silenceSinceMs > 120) {
+          const releases = this.neural.reset();
+          this.activeNeuralMidis.clear();
+          this.onsetLog = [];
+          return {
+            onsets: [],
+            releases,
+            activeMidis: [],
+            liveLevel: this.lastLiveLevel,
+          };
+        }
+      } else {
+        this.silenceSinceMs = 0;
+      }
+
       if (nowMs < this.synthMuteUntilMs) {
         const releases = this.neural.reset();
         this.activeNeuralMidis.clear();
@@ -592,6 +620,38 @@ class MicAudioInputService {
    * the gate is 0.06 stricter there. Wait/Rhythm match against the score only,
    * so they keep the more sensitive gate for soft attacks.
    */
+  /**
+   * Physical veto applied to every new key the network proposes.
+   *
+   * The model recognises piano *timbre*; it can therefore name a note from a
+   * breath of air, and it can hear the strong second partial of a note as the
+   * note an octave below. Both are refused here, with the raw microphone
+   * signal: a real strike has energy above the measured room noise, and a real
+   * note has a fundamental at its own pitch. Held keys are never re-checked,
+   * so a decaying note is not cut off.
+   */
+  private acceptNeuralNote(midi: number): boolean {
+    if (!this.analyser || !this.timeDomainBuffer) return true;
+    this.analyser.getFloatTimeDomainData(this.timeDomainBuffer);
+    return hasPhysicalEvidenceForNote(
+      this.timeDomainBuffer,
+      this.sampleRate,
+      midi,
+      this.neuralSilenceFloor()
+    );
+  }
+
+  /**
+   * Level below which the room counts as silent. It follows the measured room
+   * noise (+10 dB), but is also capped relative to the piano's own peak so a
+   * badly calibrated or noisy room does not make soft playing inaudible.
+   */
+  private neuralSilenceFloor(): number {
+    const fromNoise = this.calibration.noiseFloorRms * 3;
+    const fromPeak = Math.max(0.05, this.calibration.pianoPeakRms) * 0.05;
+    return Math.max(0.0015, Math.min(fromNoise, fromPeak));
+  }
+
   private applyNeuralGate(freePlay: boolean): void {
     const base = sensitivityToAcceptProb(this.calibration.sensitivity);
     const gate = freePlay ? Math.min(0.85, base + 0.06) : base;
