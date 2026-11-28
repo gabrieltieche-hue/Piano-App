@@ -327,22 +327,6 @@ export interface PolyphonicFreeResult {
   rms: number;
 }
 
-function sampleSpectrumPeak(
-  mag: Float32Array,
-  binHz: number,
-  freqHz: number
-): number {
-  const centerBin = freqHz / binHz;
-  const tolBins = Math.max(1, Math.ceil((freqHz * 0.015) / binHz));
-  const minB = Math.max(1, Math.floor(centerBin) - tolBins);
-  const maxB = Math.min(mag.length - 1, Math.ceil(centerBin) + tolBins);
-  let best = 0;
-  for (let b = minB; b <= maxB; b++) {
-    if (mag[b] > best) best = mag[b];
-  }
-  return best;
-}
-
 function sampleSpectrumInterpolated(
   mag: Float32Array,
   binHz: number,
@@ -352,6 +336,18 @@ function sampleSpectrumInterpolated(
   const b0 = Math.max(1, Math.min(mag.length - 2, Math.floor(exactBin)));
   const frac = Math.max(0, Math.min(1, exactBin - b0));
   return mag[b0] * (1 - frac) + mag[b0 + 1] * frac;
+}
+
+function sampleSpectrumTight(
+  mag: Float32Array,
+  binHz: number,
+  freqHz: number
+): number {
+  return Math.max(
+    sampleSpectrumInterpolated(mag, binHz, freqHz * 0.993),
+    sampleSpectrumInterpolated(mag, binHz, freqHz),
+    sampleSpectrumInterpolated(mag, binHz, freqHz * 1.007)
+  );
 }
 
 function suppressHarmonicInResidual(
@@ -367,7 +363,7 @@ function suppressHarmonicInResidual(
     const spread = Math.max(1, Math.ceil((hf * 0.022) / binHz));
     const b0 = Math.max(1, Math.floor(center) - spread);
     const b1 = Math.min(residual.length - 1, Math.ceil(center) + spread);
-    const atten = h === 1 ? 0.04 : h === 2 ? 0.12 : 0.25;
+    const atten = h === 1 ? 0.03 : h <= 3 ? 0.08 : 0.18;
     for (let b = b0; b <= b1; b++) {
       residual[b] *= atten;
     }
@@ -459,10 +455,10 @@ export function detectPolyphonicFreeNotesFromAudio(params: {
       const f0 = midiToFrequency(m);
       if (f0 * 2 >= sampleRate * 0.45) continue;
 
-      const e1 = sampleSpectrumPeak(residual, binHz, f0);
-      const e2 = sampleSpectrumPeak(residual, binHz, f0 * 2);
-      const e3 = sampleSpectrumPeak(residual, binHz, f0 * 3);
-      const e4 = m < 52 ? sampleSpectrumPeak(residual, binHz, f0 * 4) : 0;
+      const e1 = sampleSpectrumTight(residual, binHz, f0);
+      const e2 = sampleSpectrumTight(residual, binHz, f0 * 2);
+      const e3 = sampleSpectrumTight(residual, binHz, f0 * 3);
+      const e4 = m < 52 ? sampleSpectrumTight(residual, binHz, f0 * 4) : 0;
 
       // Fundamental must be genuinely present (except very low bass strings < 75 Hz)
       if (m >= 40 && e1 < onsetEnergyThreshold * 0.25) continue;
@@ -489,18 +485,28 @@ export function detectPolyphonicFreeNotesFromAudio(params: {
     const fLow = midiToFrequency(bestMidi - 1);
     const fHigh = midiToFrequency(bestMidi + 1);
     const lowNeighbour =
-      0.62 * sampleSpectrumInterpolated(residual, binHz, fLow) +
-      0.38 * sampleSpectrumInterpolated(residual, binHz, fLow * 2);
+      bestMidi < 48
+        ? 0.28 * sampleSpectrumInterpolated(residual, binHz, fLow) +
+          0.34 * sampleSpectrumInterpolated(residual, binHz, fLow * 2) +
+          0.24 * sampleSpectrumInterpolated(residual, binHz, fLow * 3) +
+          0.14 * sampleSpectrumInterpolated(residual, binHz, fLow * 4)
+        : 0.62 * sampleSpectrumInterpolated(residual, binHz, fLow) +
+          0.38 * sampleSpectrumInterpolated(residual, binHz, fLow * 2);
     const highNeighbour =
-      0.62 * sampleSpectrumInterpolated(residual, binHz, fHigh) +
-      0.38 * sampleSpectrumInterpolated(residual, binHz, fHigh * 2);
+      bestMidi < 48
+        ? 0.28 * sampleSpectrumInterpolated(residual, binHz, fHigh) +
+          0.34 * sampleSpectrumInterpolated(residual, binHz, fHigh * 2) +
+          0.24 * sampleSpectrumInterpolated(residual, binHz, fHigh * 3) +
+          0.14 * sampleSpectrumInterpolated(residual, binHz, fHigh * 4)
+        : 0.62 * sampleSpectrumInterpolated(residual, binHz, fHigh) +
+          0.38 * sampleSpectrumInterpolated(residual, binHz, fHigh * 2);
     const contrast = bestScore / Math.max(1e-6, (lowNeighbour + highNeighbour) * 0.5);
 
     // Reject octave-up ghost if bestMidi-12 has strong fundamental in original spectrum
     let isOctaveGhost = false;
     if (bestMidi - 12 >= MIN_FREE_MIDI && !detectedFrameMidis.has(bestMidi - 12)) {
       const fSub = midiToFrequency(bestMidi - 12);
-      const subE1 = sampleSpectrumPeak(mag, binHz, fSub);
+      const subE1 = sampleSpectrumTight(mag, binHz, fSub);
       if (subE1 > bestE1 * 1.1 && subE1 > sustainEnergyThreshold * 0.6) {
         isOctaveGhost = true;
       }
@@ -508,11 +514,12 @@ export function detectPolyphonicFreeNotesFromAudio(params: {
 
     // Reject broadband non-tonal noise (speech/room rustle where peak barely exceeds average spectrum)
     const peakToMean = Math.max(bestE1, bestE2) / Math.max(1e-6, avgBinMag);
+    const minContrast = bestMidi < 43 ? 1.18 : 1.34;
 
-    if (!isOctaveGhost && contrast >= 1.35 && peakToMean >= 2.6) {
+    if (!isOctaveGhost && contrast >= minContrast && peakToMean >= 2.6) {
       detectedFrameMidis.add(bestMidi);
       detectedEnergies.set(bestMidi, bestScore);
-      suppressHarmonicInResidual(residual, binHz, fBest, 5);
+      suppressHarmonicInResidual(residual, binHz, fBest, 6);
     } else {
       // Mask out spurious peak so remaining real chord notes can still be evaluated
       suppressHarmonicInResidual(residual, binHz, fBest, 2);

@@ -111,6 +111,7 @@ export function evaluateWaitMode(params: {
   handMode: HandSelection;
   satisfiedIds: Set<string>;
   activeHeldMidis: Set<number>;
+  consumedMidis?: Set<number>;
   requireHold: boolean;
   chordToleranceSec: number;
   earlyAcceptanceSec?: number;
@@ -124,6 +125,7 @@ export function evaluateWaitMode(params: {
     handMode,
     satisfiedIds,
     activeHeldMidis,
+    consumedMidis,
     requireHold,
     chordToleranceSec,
     earlyAcceptanceSec = 0.2,
@@ -192,7 +194,9 @@ export function evaluateWaitMode(params: {
         )
       : [];
 
-  const attacksMet = requiredAttackMidis.every((m) => activeHeldMidis.has(m));
+  const attacksMet = requiredAttackMidis.every(
+    (m) => activeHeldMidis.has(m) && !consumedMidis?.has(m)
+  );
   const holdsMet = requiredHoldMidis.every((m) => activeHeldMidis.has(m));
 
   // Hit satisfied either right on time or within early acceptance window!

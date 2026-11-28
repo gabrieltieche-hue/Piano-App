@@ -166,10 +166,10 @@ export const VirtualKeyboard: React.FC<VirtualKeyboardProps> = ({
                 {showNoteNamesOnKeys && (showAlways || showFullOnWide) && (
                   <span
                     className={`font-semibold leading-none tracking-tight ${
-                      showAlways ? 'inline' : 'hidden lg:inline'
+                      showAlways ? 'inline' : 'hidden md:inline'
                     } ${
                       totalWhite > 40
-                        ? 'text-[7.5px] xl:text-[8.5px]'
+                        ? 'text-[7px] md:text-[7.5px] xl:text-[8.5px]'
                         : 'text-[10px] sm:text-[11px]'
                     } ${
                       isPressed

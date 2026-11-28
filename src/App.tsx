@@ -57,6 +57,7 @@ import {
   getMeasureDurationSec,
   isHandActive,
   recomputePieceMeasures,
+  type SessionSummary,
 } from './utils/practiceEngine';
 import {
   buildKeyboardLayout,
@@ -125,6 +126,7 @@ export default function App() {
   const [sustainDown, setSustainDown] = useState<boolean>(false);
   const [measureErrors, setMeasureErrors] = useState<Record<number, number>>({});
   const [sessionHistory, setSessionHistory] = useState<SessionRecord[]>([]);
+  const [lastLoopSummary, setLastLoopSummary] = useState<SessionSummary | null>(null);
 
   // Overlays & UI state
   const [toolbarCollapsed, setToolbarCollapsed] = useState<boolean>(false);
@@ -180,6 +182,13 @@ export default function App() {
   const bannerTimerRef = useRef<number | null>(null);
   const micHoldExpiryRef = useRef<Map<number, number>>(new Map());
   const latchedWaitMicMidisRef = useRef<Set<number>>(new Set());
+  const consumedWaitMidisRef = useRef<Set<number>>(new Set());
+  const lastSavedLoopMetaRef = useRef<{
+    key: string;
+    accuracy: number;
+    tempo: number;
+    timestamp: number;
+  } | null>(null);
   const userHeldMidisRef = useRef<Set<number>>(new Set());
   const downKeysRef = useRef<Set<string>>(new Set());
 
@@ -320,7 +329,7 @@ export default function App() {
   }, []);
 
   const resetTracking = useCallback(
-    (targetTime: number) => {
+    (targetTime: number, preserveLoopSummary = false) => {
       playbackRef.current.currentTime = targetTime;
       playbackRef.current.isPausedByWait = false;
       playbackRef.current.expectedWaitMidis = new Set();
@@ -338,8 +347,13 @@ export default function App() {
       lastMetronomeBeatRef.current = -1;
       micHoldExpiryRef.current.clear();
       latchedWaitMicMidisRef.current.clear();
+      consumedWaitMidisRef.current.clear();
       micAudioInputService.resetTargetTracking();
 
+      if (!preserveLoopSummary) {
+        setLastLoopSummary(null);
+        lastSavedLoopMetaRef.current = null;
+      }
       setMeasureErrors({});
       setExpectedWaitMidis(new Set());
       setExpectedHoldMidis(new Set());
@@ -462,30 +476,64 @@ export default function App() {
     settings.handMode,
   ]);
 
-  const recordCurrentSession = useCallback(async () => {
-    const summary = buildLiveSummary();
-    if (summary.notesTotal === 0 || judgmentRecordsRef.current.length === 0) {
+  const recordCurrentSession = useCallback(
+    async (options?: { isLoopPass?: boolean }) => {
+      const summary = buildLiveSummary();
+      if (summary.notesTotal === 0 || judgmentRecordsRef.current.length === 0) {
+        return summary;
+      }
+
+      if (options?.isLoopPass) {
+        const key = `${activePiece.id}|${practiceMode}|${settings.handMode}|${loopStartMeasure}-${loopEndMeasure}`;
+        const prev = lastSavedLoopMetaRef.current;
+        const now = Date.now();
+        const shouldSaveLoop =
+          !prev ||
+          prev.key !== key ||
+          prev.tempo !== tempoPercent ||
+          summary.overallAccuracy > prev.accuracy ||
+          (now - prev.timestamp >= 45000 && summary.overallAccuracy !== prev.accuracy);
+
+        if (!shouldSaveLoop) {
+          return summary;
+        }
+        lastSavedLoopMetaRef.current = {
+          key,
+          accuracy: summary.overallAccuracy,
+          tempo: tempoPercent,
+          timestamp: now,
+        };
+      }
+
+      const rec: SessionRecord = {
+        id: `sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        pieceId: activePiece.id,
+        date: Date.now(),
+        mode: practiceMode,
+        handMode: settings.handMode,
+        tempoPercent,
+        overallAccuracy: summary.overallAccuracy,
+        pitchAccuracy: summary.pitchAccuracy,
+        rhythmAccuracy: summary.rhythmAccuracy,
+        notesHit: summary.notesHit,
+        notesTotal: summary.notesTotal,
+        measureErrors: { ...measureErrorsRef.current },
+      };
+      await saveSessionRecord(rec);
+      const updated = await loadSessionsForPiece(activePiece.id);
+      setSessionHistory(updated);
       return summary;
-    }
-    const rec: SessionRecord = {
-      id: `sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      pieceId: activePiece.id,
-      date: Date.now(),
-      mode: practiceMode,
-      handMode: settings.handMode,
+    },
+    [
+      activePiece.id,
+      buildLiveSummary,
+      loopEndMeasure,
+      loopStartMeasure,
+      practiceMode,
+      settings.handMode,
       tempoPercent,
-      overallAccuracy: summary.overallAccuracy,
-      pitchAccuracy: summary.pitchAccuracy,
-      rhythmAccuracy: summary.rhythmAccuracy,
-      notesHit: summary.notesHit,
-      notesTotal: summary.notesTotal,
-      measureErrors: { ...measureErrorsRef.current },
-    };
-    await saveSessionRecord(rec);
-    const updated = await loadSessionsForPiece(activePiece.id);
-    setSessionHistory(updated);
-    return summary;
-  }, [activePiece.id, buildLiveSummary, practiceMode, settings.handMode, tempoPercent]);
+    ]
+  );
 
   // User Key On / Off handler (shared by Web MIDI, Acoustic Mic, touch keyboard, and laptop keyboard)
   const handleUserKeyOn = useCallback(
@@ -502,6 +550,7 @@ export default function App() {
         }
       }
 
+      consumedWaitMidisRef.current.delete(midi);
       userHeldMidisRef.current.add(midi);
       playbackRef.current.activeHeldMidis.add(midi);
       setActiveHeldMidis(new Set(playbackRef.current.activeHeldMidis));
@@ -606,6 +655,7 @@ export default function App() {
       if (source === 'touch' && !midiStatus.connected) {
         audioEngine.releaseNote(`user-${midi}`);
       }
+      consumedWaitMidisRef.current.delete(midi);
       userHeldMidisRef.current.delete(midi);
       playbackRef.current.activeHeldMidis.delete(midi);
       setActiveHeldMidis(new Set(playbackRef.current.activeHeldMidis));
@@ -872,6 +922,7 @@ export default function App() {
             handMode: tp.settings.handMode,
             satisfiedIds: satisfiedWaitIdsRef.current,
             activeHeldMidis: effectiveHeldMidis,
+            consumedMidis: consumedWaitMidisRef.current,
             requireHold: requireHoldEffective,
             chordToleranceSec: tp.settings.waitChordToleranceMs / 1000,
             earlyAcceptanceSec: 0.22,
@@ -898,6 +949,18 @@ export default function App() {
                   judgment: judgedAs,
                   deltaMs: 0,
                 });
+              }
+            }
+
+            // Mark struck keys as consumed so holding or mic ringing cannot swallow the next identical note!
+            for (const m of waitRes.requiredAttackMidis) {
+              consumedWaitMidisRef.current.add(m);
+              if (isMicOnly) {
+                latchedWaitMicMidisRef.current.delete(m);
+                const curExp = micHoldExpiryRef.current.get(m);
+                if (curExp !== undefined) {
+                  micHoldExpiryRef.current.set(m, Math.min(curExp, nowMs + 120));
+                }
               }
             }
 
@@ -976,7 +1039,7 @@ export default function App() {
                 const vol = active ? 0.9 : tp.settings.otherHandVolume;
                 const delayRealSec = Math.max(
                   0,
-                  (n.time - pb.currentTime) / Math.max(0.1, tempoScale)
+                  (n.time - pb.currentTime) / Math.max(0.1, tempoScale) - hardwareLatencySec
                 );
                 if (tp.micActive) {
                   micAudioInputService.notifySynthPlayback(320);
@@ -1041,9 +1104,10 @@ export default function App() {
 
           if (pb.currentTime >= endLimit) {
             if (tp.loopEnabled) {
-              // Save loop performance to session history BEFORE resetting!
+              // Preserve completed loop summary for Progrès modal & deduplicate history!
               const summary = tp.buildLiveSummary();
-              tp.recordCurrentSession();
+              setLastLoopSummary(summary);
+              tp.recordCurrentSession({ isLoopPass: true });
 
               if (tp.settings.autoProgressEnabled) {
                 const missed = judgmentRecordsRef.current.filter(
@@ -1063,7 +1127,7 @@ export default function App() {
                 }
               }
 
-              tp.resetTracking(tp.loopBounds.startTime);
+              tp.resetTracking(tp.loopBounds.startTime, true);
               if (tp.settings.loopPauseSeconds > 0 || tp.settings.preCountEnabled) {
                 tp.startPlayback(tp.settings.loopPauseSeconds);
               }
@@ -1243,6 +1307,7 @@ export default function App() {
     );
     playbackRef.current.currentTime = next;
     satisfiedWaitIdsRef.current.clear();
+    consumedWaitMidisRef.current.clear();
     playbackRef.current.satisfiedWaitIds.clear();
     triggeredListenIdsRef.current.clear();
     setSheetTime(next);
@@ -1612,7 +1677,13 @@ export default function App() {
       {showScoreModal && (
         <ScoreProgressModal
           piece={activePiece}
-          liveSummary={buildLiveSummary()}
+          liveSummary={
+            judgmentRecordsRef.current.length === 0 &&
+            wrongKeyCountRef.current === 0 &&
+            lastLoopSummary
+              ? lastLoopSummary
+              : buildLiveSummary()
+          }
           history={sessionHistory}
           onLoopMeasure={(m) => handleSetLoopRange(m, m, true)}
           onClose={() => setShowScoreModal(false)}

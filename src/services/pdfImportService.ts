@@ -1,7 +1,7 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
-  analyzeScoreImagesLocally,
+  analyzeScoreImagesLocallyAsync,
   type OmrAnalysisResult,
   type OmrPageImage,
 } from '../utils/omrEngine';
@@ -45,7 +45,7 @@ export async function importPdfLocally(
     });
   }
 
-  return analyzeScoreImagesLocally(pages, {
+  return analyzeScoreImagesLocallyAsync(pages, {
     title: file.name.replace(/\.pdf$/i, ''),
     sourceFormat: 'pdf',
     splitPoint,
@@ -77,7 +77,7 @@ export async function importImageLocally(
   bitmap.close();
 
   const imgData = ctx.getImageData(0, 0, width, height);
-  return analyzeScoreImagesLocally(
+  return analyzeScoreImagesLocallyAsync(
     [{ width: imgData.width, height: imgData.height, data: imgData.data }],
     {
       title: title.replace(/\.(png|jpg|jpeg|webp)$/i, ''),

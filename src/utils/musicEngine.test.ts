@@ -528,3 +528,166 @@ test('Upgraded OMR separates measures via vertical barlines, ignores stems/beams
   assert.ok(res.piece.notes.some((n) => n.midi === 67)); // Sol4
   assert.ok(res.piece.notes.some((n) => n.midi === 77 && n.measure === 2)); // Fa5 in Measure 2!
 });
+
+test('Wait Mode consumedMidis prevents swallowing consecutive identical notes while allowing held bass notes', () => {
+  const notes = [
+    { id: 'lh-hold', midi: 48, time: 0, duration: 2.0, velocity: 80, hand: 'left' as const, measure: 1 },
+    { id: 'rh-1', midi: 64, time: 0.0, duration: 0.14, velocity: 80, hand: 'right' as const, measure: 1 },
+    { id: 'rh-2', midi: 64, time: 0.16, duration: 0.5, velocity: 80, hand: 'right' as const, measure: 1 },
+  ];
+
+  // After rh-1 is satisfied, finger stays down on 64 (consumed) and 48 (held)
+  const swallowedCheck = evaluateWaitMode({
+    currentTime: 0.16,
+    notes,
+    handMode: 'both',
+    satisfiedIds: new Set(['lh-hold', 'rh-1']),
+    activeHeldMidis: new Set([48, 64]),
+    consumedMidis: new Set([48, 64]),
+    requireHold: true,
+    chordToleranceSec: 0.06,
+    earlyAcceptanceSec: 0.22,
+  });
+  assert.equal(swallowedCheck.shouldWait, true);
+  assert.deepEqual(swallowedCheck.newlySatisfiedIds, []);
+  assert.deepEqual(swallowedCheck.requiredAttackMidis, [64]);
+
+  // After lifting and re-striking 64 (64 removed from consumedMidis, 48 still held & consumed), rh-2 validates!
+  const restrikePass = evaluateWaitMode({
+    currentTime: 0.16,
+    notes,
+    handMode: 'both',
+    satisfiedIds: new Set(['lh-hold', 'rh-1']),
+    activeHeldMidis: new Set([48, 64]),
+    consumedMidis: new Set([48]),
+    requireHold: true,
+    chordToleranceSec: 0.06,
+    earlyAcceptanceSec: 0.22,
+  });
+  assert.equal(restrikePass.shouldWait, false);
+  assert.deepEqual(restrikePass.newlySatisfiedIds, ['rh-2']);
+});
+
+test('Polyphonic Free-Play DSP detects bass Fa1 (< Sol2) and rejects 3rd-harmonic Sol5 fifth ghost on loud Do4', () => {
+  const sampleRate = 48000;
+  const N = 8192;
+  const calibration = buildCalibrationFromMeasurements([0.004, 0.005], [0.16], sampleRate, 1.0);
+
+  // 1. Bass Fa1 (MIDI 29 = ~43.65 Hz) with piano overtone profile
+  const bassSamples = new Float32Array(N);
+  const fFa1 = midiToFrequency(29);
+  for (let i = 0; i < N; i++) {
+    const t = i / sampleRate;
+    bassSamples[i] =
+      0.06 * Math.sin(2 * Math.PI * fFa1 * t) +
+      0.11 * Math.sin(2 * Math.PI * fFa1 * 2 * t) +
+      0.09 * Math.sin(2 * Math.PI * fFa1 * 3 * t) +
+      0.06 * Math.sin(2 * Math.PI * fFa1 * 4 * t);
+  }
+  const bassTracker = createFreePlayTrackerState();
+  const b1 = detectPolyphonicFreeNotesFromAudio({
+    samples: bassSamples,
+    sampleRate,
+    calibration,
+    state: bassTracker,
+    nowMs: 100,
+  });
+  const b2 = detectPolyphonicFreeNotesFromAudio({
+    samples: bassSamples,
+    sampleRate,
+    calibration,
+    state: bassTracker,
+    nowMs: 130,
+  });
+  const bassActive = new Set([...b1.activeMidis, ...b2.activeMidis]);
+  assert.equal(bassActive.has(29), true);
+
+  // 2. Loud Do4 (60) with strong 2nd (Do5=72) & 3rd (Sol5=79) harmonics must NOT hallucinate Sol5 (79)!
+  const loudDo4 = new Float32Array(N);
+  const fDo4 = midiToFrequency(60);
+  for (let i = 0; i < N; i++) {
+    const t = i / sampleRate;
+    loudDo4[i] =
+      0.20 * Math.sin(2 * Math.PI * fDo4 * t) +
+      0.11 * Math.sin(2 * Math.PI * fDo4 * 2 * t) +
+      0.08 * Math.sin(2 * Math.PI * fDo4 * 3 * t);
+  }
+  const fifthTracker = createFreePlayTrackerState();
+  detectPolyphonicFreeNotesFromAudio({
+    samples: loudDo4,
+    sampleRate,
+    calibration,
+    state: fifthTracker,
+    nowMs: 100,
+    maxPolyphony: 4,
+  });
+  const fRes = detectPolyphonicFreeNotesFromAudio({
+    samples: loudDo4,
+    sampleRate,
+    calibration,
+    state: fifthTracker,
+    nowMs: 130,
+    maxPolyphony: 4,
+  });
+  assert.equal(fRes.activeMidis.includes(60), true);
+  assert.equal(fRes.activeMidis.includes(72), false);
+  assert.equal(fRes.activeMidis.includes(79), false);
+});
+
+test('OMR avoids duplicating middle Do4 between close Treble/Bass staves and preserves chord seconds', () => {
+  const width = 320;
+  const height = 160;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  rgba.fill(255);
+
+  const ink = (x: number, y: number) => {
+    if (x < 0 || x >= width || y < 0 || y >= height) return;
+    const idx = (y * width + x) * 4;
+    rgba[idx] = 10;
+    rgba[idx + 1] = 10;
+    rgba[idx + 2] = 10;
+    rgba[idx + 3] = 255;
+  };
+
+  // Close grand staff: spacing = 8. Treble topY=20..52, Bass topY=76..108 (gap = 24px = 3*spacing!)
+  const trebleYs = [20, 28, 36, 44, 52];
+  const bassYs = [76, 84, 92, 100, 108];
+  for (const ly of [...trebleYs, ...bassYs]) {
+    for (let x = 15; x < 305; x++) ink(x, ly);
+  }
+  // Shared grand barline at x=290
+  for (let y = 20; y <= 108; y++) ink(290, y);
+
+  // Single middle Do4 ledger note in treble zone (y = 60, above midGrandY = 64)
+  for (let dy = -3; dy <= 3; dy++) {
+    for (let dx = -4; dx <= 4; dx++) {
+      if ((dx * dx) / 16 + (dy * dy) / 9 <= 1) ink(120 + dx, 60 + dy);
+    }
+  }
+  for (let y = 32; y <= 60; y++) ink(124, y);
+
+  // Chord second on Treble at x=210: Mi5 (y=24) and Fa5 (y=20) — 0.5*spacing = 4px vertical apart!
+  for (let dy = -3; dy <= 3; dy++) {
+    for (let dx = -4; dx <= 4; dx++) {
+      if ((dx * dx) / 16 + (dy * dy) / 9 <= 1) {
+        ink(206 + dx, 24 + dy);
+        ink(213 + dx, 20 + dy);
+      }
+    }
+  }
+  for (let y = 20; y <= 50; y++) ink(210, y);
+
+  const res = analyzeScoreImagesLocally([{ width, height, data: rgba }], {
+    title: 'Close Grand Staff & Seconds',
+    sourceFormat: 'pdf',
+  });
+
+  // Middle Do4 (60) must appear only once (treble), never duplicated in bass!
+  const middleDoNotes = res.piece.notes.filter((n) => n.midi === 60);
+  assert.equal(middleDoNotes.length, 1);
+
+  // Second interval Mi5 (76) + Fa5 (77) must both be preserved
+  assert.equal(res.piece.notes.some((n) => n.midi === 76), true);
+  assert.equal(res.piece.notes.some((n) => n.midi === 77), true);
+});
+

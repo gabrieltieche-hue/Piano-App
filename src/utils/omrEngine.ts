@@ -60,7 +60,7 @@ function binarizeImage(page: OmrPageImage): {
   const { width, height, data } = page;
   const total = width * height;
   const gray = new Uint8Array(total);
-  const integral = new Int32Array(total);
+  const integral = new Float64Array(total);
 
   for (let y = 0; y < height; y++) {
     let rowSum = 0;
@@ -590,11 +590,20 @@ function detectNotesInStaff(
   barlines: number[],
   systemOffsetSec: number,
   bpm: number,
-  timeSignature: [number, number]
+  timeSignature: [number, number],
+  bounds?: { minY?: number; maxY?: number }
 ): { notes: NoteEvent[]; measureCount: number } {
   const spacing = staff.lineSpacing;
-  const searchTop = Math.max(0, Math.round(staff.topY - spacing * 3.5));
-  const searchBottom = Math.min(height - 1, Math.round(staff.bottomY + spacing * 3.5));
+  const searchTop = Math.max(
+    bounds?.minY ?? 0,
+    0,
+    Math.round(staff.topY - spacing * 3.5)
+  );
+  const searchBottom = Math.min(
+    bounds?.maxY ?? height - 1,
+    height - 1,
+    Math.round(staff.bottomY + spacing * 3.5)
+  );
 
   const stemMask = buildStemMask(
     staffless,
@@ -734,7 +743,7 @@ function detectNotesInStaff(
   candidates.sort((a, b) => b.score - a.score);
   const kept: { x: number; y: number; isHollow: boolean }[] = [];
   const minDistX = Math.max(4, spacing * 1.05);
-  const minDistY = Math.max(3, spacing * 0.65);
+  const minDistY = Math.max(2, spacing * 0.36);
 
   for (const c of candidates) {
     const overlaps = kept.some(
@@ -812,6 +821,121 @@ export interface OmrAnalysisResult {
   notesDetected: number;
 }
 
+function processSingleOmrPage(
+  page: OmrPageImage,
+  systemTimeOffsetRef: { value: number },
+  bpm: number,
+  timeSignature: [number, number]
+): { notes: NoteEvent[]; stavesCount: number } {
+  const quarterSec = 60 / bpm;
+  const beatsPerMeasureQuarter = timeSignature[0] * (4 / timeSignature[1]);
+  const measureDurationSec = beatsPerMeasureQuarter * quarterSec;
+
+  const { binary: rawBinary, width, height } = binarizeImage(page);
+  const binary = deskewBinary(rawBinary, width, height);
+  const staves = detectStavesFromBinary(binary, width, height);
+  if (staves.length === 0) {
+    return { notes: [], stavesCount: 0 };
+  }
+
+  const staffless = removeStaffLinesFromBinary(binary, width, height, staves);
+  const systems = groupGrandStaves(staffless, width, staves);
+  const pageNotes: NoteEvent[] = [];
+
+  for (const sys of systems) {
+    const trebleBars = detectBarlinesInStaff(staffless, width, sys.treble);
+    const bassBars = sys.bass
+      ? detectBarlinesInStaff(staffless, width, sys.bass)
+      : [];
+    const mergedBars = Array.from(new Set([...trebleBars, ...bassBars])).sort(
+      (a, b) => a - b
+    );
+
+    const midGrandY = sys.bass
+      ? Math.round((sys.treble.bottomY + sys.bass.topY) / 2)
+      : undefined;
+
+    const trebleRes = detectNotesInStaff(
+      staffless,
+      width,
+      height,
+      sys.treble,
+      mergedBars,
+      systemTimeOffsetRef.value,
+      bpm,
+      timeSignature,
+      midGrandY !== undefined ? { maxY: midGrandY } : undefined
+    );
+    pageNotes.push(...trebleRes.notes);
+
+    let maxMeasuresInSystem = trebleRes.measureCount;
+    if (sys.bass) {
+      const bassRes = detectNotesInStaff(
+        staffless,
+        width,
+        height,
+        sys.bass,
+        mergedBars,
+        systemTimeOffsetRef.value,
+        bpm,
+        timeSignature,
+        midGrandY !== undefined ? { minY: midGrandY + 1 } : undefined
+      );
+      pageNotes.push(...bassRes.notes);
+      maxMeasuresInSystem = Math.max(maxMeasuresInSystem, bassRes.measureCount);
+    }
+
+    systemTimeOffsetRef.value += Math.max(1, maxMeasuresInSystem) * measureDurationSec;
+  }
+
+  return { notes: pageNotes, stavesCount: staves.length };
+}
+
+function finalizeOmrPiece(
+  allNotes: NoteEvent[],
+  totalStaves: number,
+  options: {
+    title: string;
+    sourceFormat: SourceFormat;
+    bpm: number;
+    timeSignature: [number, number];
+    splitPoint: number;
+  }
+): OmrAnalysisResult {
+  const deduped: NoteEvent[] = [];
+  for (const n of allNotes) {
+    const dup = deduped.some(
+      (d) => d.midi === n.midi && Math.abs(d.time - n.time) < 0.08 && d.hand === n.hand
+    );
+    if (!dup) deduped.push(n);
+  }
+
+  const computed = recomputePieceMeasures(deduped, options.bpm, options.timeSignature);
+  const now = Date.now();
+
+  const piece: Piece = {
+    id: `piece-${now}-${Math.random().toString(36).slice(2, 7)}`,
+    title: options.title,
+    composer: options.sourceFormat === 'pdf' ? 'Import PDF local' : 'Import Photo local',
+    sourceFormat: options.sourceFormat,
+    createdAt: now,
+    updatedAt: now,
+    bpm: options.bpm,
+    timeSignature: options.timeSignature,
+    totalMeasures: computed.totalMeasures,
+    duration: computed.duration,
+    splitPoint: options.splitPoint,
+    hasFingerings: false,
+    notes: computed.notes,
+  };
+
+  return {
+    piece,
+    stavesDetected: totalStaves,
+    notesDetected: computed.notes.length,
+  };
+}
+
 /**
  * Runs 100% local multi-stage OMR across rendered score pages (PDF or Photo):
  * Adaptive Bradley binarization -> Deskew -> 5-line Staff Detection ->
@@ -831,95 +955,62 @@ export function analyzeScoreImagesLocally(
   const bpm = options.bpm ?? 92;
   const timeSignature: [number, number] = options.timeSignature ?? [4, 4];
   const splitPoint = options.splitPoint ?? 60;
-  const quarterSec = 60 / bpm;
-  const beatsPerMeasureQuarter = timeSignature[0] * (4 / timeSignature[1]);
-  const measureDurationSec = beatsPerMeasureQuarter * quarterSec;
 
   const allNotes: NoteEvent[] = [];
   let totalStaves = 0;
-  let systemTimeOffset = 0;
+  const systemTimeOffsetRef = { value: 0 };
 
   for (const page of pages) {
-    const { binary: rawBinary, width, height } = binarizeImage(page);
-    const binary = deskewBinary(rawBinary, width, height);
-    const staves = detectStavesFromBinary(binary, width, height);
-    totalStaves += staves.length;
-    if (staves.length === 0) continue;
-
-    const staffless = removeStaffLinesFromBinary(binary, width, height, staves);
-    const systems = groupGrandStaves(staffless, width, staves);
-
-    for (const sys of systems) {
-      const trebleBars = detectBarlinesInStaff(staffless, width, sys.treble);
-      const bassBars = sys.bass
-        ? detectBarlinesInStaff(staffless, width, sys.bass)
-        : [];
-      const mergedBars = Array.from(new Set([...trebleBars, ...bassBars])).sort(
-        (a, b) => a - b
-      );
-
-      const trebleRes = detectNotesInStaff(
-        staffless,
-        width,
-        height,
-        sys.treble,
-        mergedBars,
-        systemTimeOffset,
-        bpm,
-        timeSignature
-      );
-      allNotes.push(...trebleRes.notes);
-
-      let maxMeasuresInSystem = trebleRes.measureCount;
-      if (sys.bass) {
-        const bassRes = detectNotesInStaff(
-          staffless,
-          width,
-          height,
-          sys.bass,
-          mergedBars,
-          systemTimeOffset,
-          bpm,
-          timeSignature
-        );
-        allNotes.push(...bassRes.notes);
-        maxMeasuresInSystem = Math.max(maxMeasuresInSystem, bassRes.measureCount);
-      }
-
-      systemTimeOffset += Math.max(1, maxMeasuresInSystem) * measureDurationSec;
-    }
+    const res = processSingleOmrPage(page, systemTimeOffsetRef, bpm, timeSignature);
+    totalStaves += res.stavesCount;
+    allNotes.push(...res.notes);
   }
 
-  const deduped: NoteEvent[] = [];
-  for (const n of allNotes) {
-    const dup = deduped.some(
-      (d) => d.midi === n.midi && Math.abs(d.time - n.time) < 0.08 && d.hand === n.hand
-    );
-    if (!dup) deduped.push(n);
-  }
-
-  const computed = recomputePieceMeasures(deduped, bpm, timeSignature);
-  const now = Date.now();
-
-  const piece: Piece = {
-    id: `piece-${now}-${Math.random().toString(36).slice(2, 7)}`,
+  return finalizeOmrPiece(allNotes, totalStaves, {
     title: options.title,
-    composer: options.sourceFormat === 'pdf' ? 'Import PDF local' : 'Import Photo local',
     sourceFormat: options.sourceFormat,
-    createdAt: now,
-    updatedAt: now,
     bpm,
     timeSignature,
-    totalMeasures: computed.totalMeasures,
-    duration: computed.duration,
     splitPoint,
-    hasFingerings: false,
-    notes: computed.notes,
-  };
+  });
+}
 
-  return {
-    piece,
-    stavesDetected: totalStaves,
-    notesDetected: computed.notes.length,
-  };
+/**
+ * Asynchronous multi-page OMR yielding to the browser event loop between pages
+ * so multi-page high-resolution PDF imports never freeze the tablet UI.
+ */
+export async function analyzeScoreImagesLocallyAsync(
+  pages: OmrPageImage[],
+  options: {
+    title: string;
+    sourceFormat: SourceFormat;
+    bpm?: number;
+    timeSignature?: [number, number];
+    splitPoint?: number;
+  }
+): Promise<OmrAnalysisResult> {
+  const bpm = options.bpm ?? 92;
+  const timeSignature: [number, number] = options.timeSignature ?? [4, 4];
+  const splitPoint = options.splitPoint ?? 60;
+
+  const allNotes: NoteEvent[] = [];
+  let totalStaves = 0;
+  const systemTimeOffsetRef = { value: 0 };
+
+  for (let i = 0; i < pages.length; i++) {
+    if (i > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+    const res = processSingleOmrPage(pages[i], systemTimeOffsetRef, bpm, timeSignature);
+    totalStaves += res.stavesCount;
+    allNotes.push(...res.notes);
+  }
+
+  return finalizeOmrPiece(allNotes, totalStaves, {
+    title: options.title,
+    sourceFormat: options.sourceFormat,
+    bpm,
+    timeSignature,
+    splitPoint,
+  });
 }

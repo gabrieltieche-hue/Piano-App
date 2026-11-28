@@ -52,6 +52,7 @@ class MicAudioInputService {
   private lastTriggerTimesMs = new Map<number, number>();
   private freeTracker: FreePlayTrackerState = createFreePlayTrackerState();
   private lastFreePollMs = 0;
+  private lastLiveLevel = 0;
   private synthMuteUntilMs = 0;
   private active = false;
   private calibrated = false;
@@ -211,6 +212,7 @@ class MicAudioInputService {
     this.previousEnergies.clear();
     this.lastTriggerTimesMs.clear();
     this.freeTracker = createFreePlayTrackerState();
+    this.lastLiveLevel = 0;
   }
 
   public sampleCurrentRms(): number {
@@ -250,7 +252,8 @@ class MicAudioInputService {
     if (nowMs < this.synthMuteUntilMs) {
       const rms = computeRms(this.timeDomainBuffer, 2048);
       const peakRef = Math.max(0.05, this.calibration.pianoPeakRms);
-      return { triggeredMidis: [], liveLevel: Math.min(1, rms / peakRef) };
+      this.lastLiveLevel = Math.min(1, rms / peakRef);
+      return { triggeredMidis: [], liveLevel: this.lastLiveLevel };
     }
 
     const result = detectExpectedNotesFromAudio({
@@ -272,9 +275,10 @@ class MicAudioInputService {
     }
 
     const peakRef = Math.max(0.05, this.calibration.pianoPeakRms);
+    this.lastLiveLevel = Math.min(1, result.currentRms / peakRef);
     return {
       triggeredMidis: result.triggeredMidis,
-      liveLevel: Math.min(1, result.currentRms / peakRef),
+      liveLevel: this.lastLiveLevel,
     };
   }
 
@@ -288,6 +292,7 @@ class MicAudioInputService {
     liveLevel: number;
   } {
     if (!this.active || !this.analyser || !this.timeDomainBuffer) {
+      this.lastLiveLevel = 0;
       return { onsets: [], releases: [], activeMidis: [], liveLevel: 0 };
     }
 
@@ -298,7 +303,7 @@ class MicAudioInputService {
         onsets: [],
         releases: [],
         activeMidis: Array.from(this.freeTracker.activeNotes.keys()),
-        liveLevel: 0,
+        liveLevel: this.lastLiveLevel,
       };
     }
     this.lastFreePollMs = nowMs;
@@ -309,11 +314,12 @@ class MicAudioInputService {
       const releases = this.resetFreeTracking();
       const rms = computeRms(this.timeDomainBuffer, 2048);
       const peakRef = Math.max(0.05, this.calibration.pianoPeakRms);
+      this.lastLiveLevel = Math.min(1, rms / peakRef);
       return {
         onsets: [],
         releases,
         activeMidis: [],
-        liveLevel: Math.min(1, rms / peakRef),
+        liveLevel: this.lastLiveLevel,
       };
     }
 
@@ -327,11 +333,12 @@ class MicAudioInputService {
     });
 
     const peakRef = Math.max(0.05, this.calibration.pianoPeakRms);
+    this.lastLiveLevel = Math.min(1, res.rms / peakRef);
     return {
       onsets: res.onsets,
       releases: res.releases,
       activeMidis: res.activeMidis,
-      liveLevel: Math.min(1, res.rms / peakRef),
+      liveLevel: this.lastLiveLevel,
     };
   }
 }
