@@ -323,18 +323,6 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
               />
             </div>
 
-            <label className="flex items-center justify-between gap-3 py-1 cursor-pointer">
-              <span className="text-slate-200">Pré-compte (1, 2, 3, 4) avant boucle</span>
-              <input
-                type="checkbox"
-                checked={settings.preCountEnabled}
-                onChange={(e) =>
-                  onUpdateSettings({ preCountEnabled: e.target.checked })
-                }
-                className="w-5 h-5 accent-sky-400 rounded"
-              />
-            </label>
-
             <div className="space-y-1">
               <div className="flex items-center justify-between text-xs text-slate-300">
                 <span>Pause entre chaque boucle</span>

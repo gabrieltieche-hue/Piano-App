@@ -16,7 +16,6 @@ interface PracticeControlsBarProps {
   isPlaying: boolean;
   isPausedByWait: boolean;
   isLoopPausing: boolean;
-  preCountDisplay: number | null;
   tempoPercent: number;
   baseBpm: number;
   autoProgressEnabled: boolean;
@@ -45,7 +44,6 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
   isPlaying,
   isPausedByWait,
   isLoopPausing,
-  preCountDisplay,
   tempoPercent,
   baseBpm,
   autoProgressEnabled,
@@ -113,15 +111,15 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
               type="button"
               onClick={onTogglePlay}
               className="h-9 px-5 rounded-full bg-sky-400 hover:bg-sky-300 text-slate-950 font-semibold text-xs flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0 shadow-[0_0_18px_rgba(56,189,248,0.28)]"
-              aria-label={isPlaying || isLoopPausing || preCountDisplay !== null ? 'Mettre en pause' : 'Lancer la lecture'}
+              aria-label={isPlaying || isLoopPausing ? 'Mettre en pause' : 'Lancer la lecture'}
             >
-              {isPlaying || isLoopPausing || preCountDisplay !== null ? (
+              {isPlaying || isLoopPausing ? (
                 <Pause className="w-3.5 h-3.5" />
               ) : (
                 <Play className="w-3.5 h-3.5 fill-current" />
               )}
               <span>
-                {isPlaying || isLoopPausing || preCountDisplay !== null ? 'Pause' : 'Jouer'}
+                {isPlaying || isLoopPausing ? 'Pause' : 'Jouer'}
               </span>
             </button>
 
@@ -130,12 +128,7 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
                 Pause boucle…
               </span>
             )}
-            {!isLoopPausing && preCountDisplay !== null && (
-              <span className="font-mono-tabular text-xs font-bold text-amber-300 pl-1 whitespace-nowrap">
-                Décompte : {preCountDisplay}
-              </span>
-            )}
-            {!isLoopPausing && preCountDisplay === null && isPausedByWait && (
+            {!isLoopPausing && isPausedByWait && (
               <span className="text-xs font-medium text-sky-300 whitespace-nowrap pl-1">
                 Attente de votre note…
               </span>

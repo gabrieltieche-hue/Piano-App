@@ -87,7 +87,6 @@ export interface PracticeSettings {
   waitChordToleranceMs: number; // e.g. 120
   audioLatencyMs: number; // 0..200 ms Android speaker latency compensation
   metronomeEnabled: boolean;
-  preCountEnabled: boolean;
   loopPauseSeconds: number; // 0..4
   fallSpeedMultiplier: number; // 0.5..2.5
   autoProgressEnabled: boolean;
@@ -110,7 +109,6 @@ export const DEFAULT_PRACTICE_SETTINGS: PracticeSettings = {
   waitChordToleranceMs: 120,
   audioLatencyMs: 45,
   metronomeEnabled: false,
-  preCountEnabled: true,
   loopPauseSeconds: 1,
   fallSpeedMultiplier: 1.0,
   autoProgressEnabled: false,

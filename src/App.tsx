@@ -110,7 +110,6 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [isPausedByWait, setIsPausedByWait] = useState<boolean>(false);
   const [isLoopPausing, setIsLoopPausing] = useState<boolean>(false);
-  const [preCountDisplay, setPreCountDisplay] = useState<number | null>(null);
   const [currentMeasure, setCurrentMeasure] = useState<number>(1);
   const [sheetTime, setSheetTime] = useState<number>(0);
   const [metronomeVisualBeat, setMetronomeVisualBeat] = useState<{
@@ -178,7 +177,7 @@ export default function App() {
   const waitStartMsRef = useRef<number | null>(null);
   const measureErrorsRef = useRef<Record<number, number>>({});
   const lastMetronomeBeatRef = useRef<number>(-1);
-  const preCountTimerRef = useRef<number | null>(null);
+  const loopPauseTimerRef = useRef<number | null>(null);
   const bannerTimerRef = useRef<number | null>(null);
   const micHoldExpiryRef = useRef<Map<number, number>>(new Map());
   const latchedWaitMicMidisRef = useRef<Set<number>>(new Set());
@@ -201,7 +200,6 @@ export default function App() {
   useWakeLock(
     isPlaying ||
       isLoopPausing ||
-      preCountDisplay !== null ||
       midiStatus.connected ||
       micStatus.active ||
       practiceMode === 'free'
@@ -319,12 +317,11 @@ export default function App() {
     [activePiece.id]
   );
 
-  const clearPreCount = useCallback(() => {
-    if (preCountTimerRef.current !== null) {
-      window.clearTimeout(preCountTimerRef.current);
-      preCountTimerRef.current = null;
+  const clearLoopPause = useCallback(() => {
+    if (loopPauseTimerRef.current !== null) {
+      window.clearTimeout(loopPauseTimerRef.current);
+      loopPauseTimerRef.current = null;
     }
-    setPreCountDisplay(null);
     setIsLoopPausing(false);
   }, []);
 
@@ -384,72 +381,39 @@ export default function App() {
   }, []);
 
   const stopPlayback = useCallback(() => {
-    clearPreCount();
+    clearLoopPause();
     playbackRef.current.isPlaying = false;
     setIsPlaying(false);
     setIsPausedByWait(false);
     setMetronomeVisualBeat(null);
     closeAllLiveNotes(true);
     audioEngine.stopAll();
-  }, [clearPreCount, closeAllLiveNotes]);
+  }, [clearLoopPause, closeAllLiveNotes]);
 
   const startPlayback = useCallback(
     (withPauseSec = 0) => {
       audioEngine.unlock();
-      clearPreCount();
+      clearLoopPause();
 
       const startTransportNow = () => {
         setIsLoopPausing(false);
         playbackRef.current.isPlaying = true;
         setIsPlaying(true);
-        setPreCountDisplay(null);
-      };
-
-      const doPreCount = () => {
-        setIsLoopPausing(false);
-        if (!settings.preCountEnabled) {
-          startTransportNow();
-          return;
-        }
-        const beats = activePiece.timeSignature[0] || 4;
-        const beatSecBase = getBeatDurationSec(activePiece.bpm, activePiece.timeSignature);
-        const beatMs = (beatSecBase / Math.max(0.1, tempoPercent / 100)) * 1000;
-        let step = 1;
-
-        const tickCount = () => {
-          if (step > beats) {
-            startTransportNow();
-            return;
-          }
-          setPreCountDisplay(step);
-          if (!micStatus.active || midiStatus.connected) {
-            audioEngine.playMetronomeClick(step === 1);
-          }
-          setMetronomeVisualBeat({ tick: step, accent: step === 1 });
-          step++;
-          preCountTimerRef.current = window.setTimeout(tickCount, beatMs);
-        };
-        tickCount();
       };
 
       if (withPauseSec > 0) {
         playbackRef.current.isPlaying = false;
         setIsPlaying(false);
         setIsLoopPausing(true);
-        preCountTimerRef.current = window.setTimeout(doPreCount, withPauseSec * 1000);
+        loopPauseTimerRef.current = window.setTimeout(
+          startTransportNow,
+          withPauseSec * 1000
+        );
       } else {
-        doPreCount();
+        startTransportNow();
       }
     },
-    [
-      activePiece.bpm,
-      activePiece.timeSignature,
-      clearPreCount,
-      micStatus.active,
-      midiStatus.connected,
-      settings.preCountEnabled,
-      tempoPercent,
-    ]
+    [clearLoopPause]
   );
 
   const buildLiveSummary = useCallback(() => {
@@ -714,7 +678,7 @@ export default function App() {
       }
       if (e.code === 'Space' && practiceMode !== 'free') {
         e.preventDefault();
-        if (playbackRef.current.isPlaying || isLoopPausing || preCountDisplay !== null) {
+        if (playbackRef.current.isPlaying || isLoopPausing) {
           stopPlayback();
         } else {
           startPlayback(0);
@@ -742,7 +706,7 @@ export default function App() {
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', releaseAllComputerKeys);
     };
-  }, [isLocked, isLoopPausing, practiceMode, preCountDisplay, startPlayback, stopPlayback]);
+  }, [isLocked, isLoopPausing, practiceMode, startPlayback, stopPlayback]);
 
   // Master Unified 60/90Hz Loop (Drives Transport + Mic + SheetMusicStrip + FallingNotesCanvas)
   const transportPropsRef = useRef({
@@ -1128,7 +1092,7 @@ export default function App() {
               }
 
               tp.resetTracking(tp.loopBounds.startTime, true);
-              if (tp.settings.loopPauseSeconds > 0 || tp.settings.preCountEnabled) {
+              if (tp.settings.loopPauseSeconds > 0) {
                 tp.startPlayback(tp.settings.loopPauseSeconds);
               }
             } else {
@@ -1509,20 +1473,6 @@ export default function App() {
           </div>
         )}
 
-        {/* Centered Pre-Count Overlay */}
-        {!isLoopPausing && preCountDisplay !== null && (
-          <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-20">
-            <div className="liquid-glass-elevated px-9 py-6 rounded-3xl shadow-2xl text-center">
-              <div className="text-xs text-slate-300 font-medium">
-                Préparez vos mains
-              </div>
-              <div className="text-5xl font-bold font-mono-tabular text-sky-300 mt-1">
-                {preCountDisplay}
-              </div>
-            </div>
-          </div>
-        )}
-
         {/* Transient Notice Toast */}
         {bannerMessage && (
           <div
@@ -1540,7 +1490,6 @@ export default function App() {
         isPlaying={isPlaying}
         isPausedByWait={isPausedByWait}
         isLoopPausing={isLoopPausing}
-        preCountDisplay={preCountDisplay}
         tempoPercent={tempoPercent}
         baseBpm={activePiece.bpm}
         autoProgressEnabled={settings.autoProgressEnabled}
@@ -1549,7 +1498,7 @@ export default function App() {
         visualIntensity={settings.visualIntensity}
         freeLiveNotesCount={freeLiveNotesCount}
         onTogglePlay={() => {
-          if (isPlaying || isLoopPausing || preCountDisplay !== null) {
+          if (isPlaying || isLoopPausing) {
             stopPlayback();
           } else {
             startPlayback(0);
