@@ -23,8 +23,10 @@ import { analyzeScoreImagesLocally } from './omrEngine';
 import { STARTER_PIECES } from './starterPieces';
 import {
   buildCalibrationFromMeasurements,
+  createFreePlayTrackerState,
   detectChromaticNoteFromAudio,
   detectExpectedNotesFromAudio,
+  detectPolyphonicFreeNotesFromAudio,
   identifyChordFrench,
   midiToFrequency,
 } from './acousticPitchEngine';
@@ -378,4 +380,151 @@ test('Acoustic DSP detects Do4 & bass La1 cleanly while rejecting sub-octave Do5
   assert.equal(chrom.isNewOnset, true);
   assert.equal(identifyChordFrench([60, 64, 67]), 'Do majeur');
   assert.equal(identifyChordFrench([57, 60, 64]), 'La mineur');
+});
+
+test('Polyphonic Free-Play DSP detects Do major triad without octave ghosts, releases on silence, and rejects noise', () => {
+  const sampleRate = 48000;
+  const N = 8192;
+  const calibration = buildCalibrationFromMeasurements([0.004, 0.005], [0.16], sampleRate, 1.0);
+  const tracker = createFreePlayTrackerState();
+
+  // Play Do4 (60) + Mi4 (64) + Sol4 (67) chord with realistic 2nd harmonics
+  const chordSamples = new Float32Array(N);
+  const f60 = midiToFrequency(60);
+  const f64 = midiToFrequency(64);
+  const f67 = midiToFrequency(67);
+  for (let i = 0; i < N; i++) {
+    const t = i / sampleRate;
+    chordSamples[i] =
+      0.11 * Math.sin(2 * Math.PI * f60 * t) + 0.045 * Math.sin(2 * Math.PI * f60 * 2 * t) +
+      0.10 * Math.sin(2 * Math.PI * f64 * t) + 0.04 * Math.sin(2 * Math.PI * f64 * 2 * t) +
+      0.10 * Math.sin(2 * Math.PI * f67 * t) + 0.04 * Math.sin(2 * Math.PI * f67 * 2 * t);
+  }
+
+  // Two consecutive frames confirm chord onset cleanly
+  const f1 = detectPolyphonicFreeNotesFromAudio({
+    samples: chordSamples,
+    sampleRate,
+    calibration,
+    state: tracker,
+    nowMs: 100,
+    maxPolyphony: 4,
+  });
+  const f2 = detectPolyphonicFreeNotesFromAudio({
+    samples: chordSamples,
+    sampleRate,
+    calibration,
+    state: tracker,
+    nowMs: 130,
+    maxPolyphony: 4,
+  });
+  const combinedActive = new Set([...f1.activeMidis, ...f2.activeMidis]);
+  assert.equal(combinedActive.has(60), true);
+  assert.equal(combinedActive.has(64), true);
+  assert.equal(combinedActive.has(67), true);
+  assert.equal(combinedActive.has(72), false); // No octave ghost Do5!
+
+  // Silence releases all active notes cleanly so none remain stuck on screen
+  const silence = new Float32Array(N);
+  detectPolyphonicFreeNotesFromAudio({
+    samples: silence,
+    sampleRate,
+    calibration,
+    state: tracker,
+    nowMs: 300,
+  });
+  const rel2 = detectPolyphonicFreeNotesFromAudio({
+    samples: silence,
+    sampleRate,
+    calibration,
+    state: tracker,
+    nowMs: 330,
+  });
+  assert.equal(tracker.activeNotes.size, 0);
+  assert.ok(rel2.releases.length >= 1);
+
+  // Broadband noise must NOT hallucinate piano notes
+  const noiseTracker = createFreePlayTrackerState();
+  const noise = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    noise[i] = ((Math.sin(i * 12.9898) * 43758.5453) % 1) * 0.03;
+  }
+  detectPolyphonicFreeNotesFromAudio({
+    samples: noise,
+    sampleRate,
+    calibration,
+    state: noiseTracker,
+    nowMs: 100,
+  });
+  const noiseRes = detectPolyphonicFreeNotesFromAudio({
+    samples: noise,
+    sampleRate,
+    calibration,
+    state: noiseTracker,
+    nowMs: 130,
+  });
+  assert.equal(noiseRes.onsets.length, 0);
+});
+
+test('Upgraded OMR separates measures via vertical barlines, ignores stems/beams, and reads ledger lines', () => {
+  const width = 420;
+  const height = 160;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  rgba.fill(255);
+
+  const ink = (x: number, y: number) => {
+    if (x < 0 || x >= width || y < 0 || y >= height) return;
+    const idx = (y * width + x) * 4;
+    rgba[idx] = 10;
+    rgba[idx + 1] = 10;
+    rgba[idx + 2] = 10;
+    rgba[idx + 3] = 255;
+  };
+
+  // Single treble staff (spacing = 8, topY = 40..72)
+  const ys = [40, 48, 56, 64, 72];
+  for (const ly of ys) {
+    for (let x = 15; x < 405; x++) ink(x, ly);
+  }
+  // Vertical barline splitting measure 1 (left) and measure 2 (right) at x=220
+  for (let y = 40; y <= 72; y++) {
+    ink(220, y);
+    ink(404, y);
+  }
+  // Measure 1 noteheads with vertical stems: Sol4 (y=64) at x=120, Do4 ledger note (y=80) at x=165
+  for (let dy = -3; dy <= 3; dy++) {
+    for (let dx = -4; dx <= 4; dx++) {
+      if ((dx * dx) / 16 + (dy * dy) / 9 <= 1) {
+        ink(120 + dx, 64 + dy);
+        ink(165 + dx, 80 + dy);
+      }
+    }
+  }
+  for (let y = 34; y <= 64; y++) ink(124, y); // stem 1
+  for (let y = 50; y <= 80; y++) ink(169, y); // stem 2
+  // Horizontal beam connecting top of stems (must NOT trigger fake notes!)
+  for (let x = 124; x <= 169; x++) {
+    ink(x, 34);
+    ink(x, 35);
+    ink(x, 36);
+  }
+
+  // Measure 2 notehead at x=300, Fa5 (y=40)
+  for (let dy = -3; dy <= 3; dy++) {
+    for (let dx = -4; dx <= 4; dx++) {
+      if ((dx * dx) / 16 + (dy * dy) / 9 <= 1) ink(300 + dx, 40 + dy);
+    }
+  }
+  for (let y = 40; y <= 68; y++) ink(296, y);
+
+  const res = analyzeScoreImagesLocally([{ width, height, data: rgba }], {
+    title: 'OMR Barline Test',
+    sourceFormat: 'pdf',
+  });
+
+  assert.equal(res.stavesDetected, 1);
+  assert.ok(res.notesDetected >= 3);
+  assert.ok(res.piece.notes.some((n) => n.midi === 60)); // Do4 ledger note!
+  assert.ok(res.piece.notes.some((n) => n.midi === 67)); // Sol4
+  assert.ok(res.piece.notes.some((n) => n.midi === 77 && n.measure === 2)); // Fa5 in Measure 2!
 });

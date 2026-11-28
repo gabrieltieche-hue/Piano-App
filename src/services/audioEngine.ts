@@ -1,18 +1,24 @@
 interface ActiveVoice {
-  stop: (releaseSec?: number) => void;
+  keyId: string;
+  midi: number;
+  createdAtMs: number;
   sustained: boolean;
+  stop: (releaseSec?: number) => void;
 }
 
+const MAX_POLYPHONY = 28;
+const MAX_SAME_MIDI_VOICES = 2;
+
 /**
- * Warm, polyphonic Concert Grand Piano synthesizer built on Web Audio API.
- * Supports shared AudioContext for mic coexistence and sample-accurate future
- * scheduling (`delaySec`) to compensate Android speaker hardware latency.
+ * Low-CPU, click-free Concert Grand Piano synthesizer built on Web Audio API.
+ * Features voice stealing (28 voices max), master dynamics headroom, lightweight
+ * stereo early-reflection hall ambience (zero heavy ConvolverNode spikes),
+ * and sample-accurate future scheduling (`delaySec`).
  */
 class PianoAudioEngine {
   private ctx: AudioContext | null = null;
   private dryGain: GainNode | null = null;
   private wetGain: GainNode | null = null;
-  private compressor: DynamicsCompressorNode | null = null;
   private pianoWave: PeriodicWave | null = null;
   private noiseBuffer: AudioBuffer | null = null;
   private activeVoices = new Map<string, ActiveVoice>();
@@ -27,40 +33,57 @@ class PianoAudioEngine {
           .webkitAudioContext;
       if (!AudioCtx) return null;
 
-      const ctx = new AudioCtx();
+      const ctx = new AudioCtx({ latencyHint: 'interactive' });
       this.ctx = ctx;
 
       const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -14;
-      comp.knee.value = 18;
-      comp.ratio.value = 4;
-      comp.attack.value = 0.004;
-      comp.release.value = 0.18;
+      comp.threshold.value = -12;
+      comp.knee.value = 16;
+      comp.ratio.value = 6;
+      comp.attack.value = 0.002;
+      comp.release.value = 0.14;
 
       const master = ctx.createGain();
-      master.gain.value = 0.85;
+      master.gain.value = 0.80;
 
       const dry = ctx.createGain();
-      dry.gain.value = 0.84;
+      dry.gain.value = 0.88;
 
+      // Lightweight warm concert hall ambience (2 cross-filtered delay taps instead of heavy ConvolverNode)
       const wet = ctx.createGain();
-      wet.gain.value = 0.22;
+      wet.gain.value = 0.16;
 
-      const convolver = ctx.createConvolver();
-      convolver.buffer = this.createHallImpulse(ctx, 1.35, 3.2);
+      const delayL = ctx.createDelay(0.1);
+      delayL.delayTime.value = 0.029;
+      const delayR = ctx.createDelay(0.1);
+      delayR.delayTime.value = 0.043;
 
-      const reverbFilter = ctx.createBiquadFilter();
-      reverbFilter.type = 'lowpass';
-      reverbFilter.frequency.value = 2600;
+      const fbL = ctx.createGain();
+      fbL.gain.value = 0.24;
+      const fbR = ctx.createGain();
+      fbR.gain.value = 0.22;
+
+      const hallFilter = ctx.createBiquadFilter();
+      hallFilter.type = 'lowpass';
+      hallFilter.frequency.value = 2400;
+
+      const merger = ctx.createChannelMerger(2);
 
       dry.connect(comp);
-      wet.connect(convolver);
-      convolver.connect(reverbFilter);
-      reverbFilter.connect(comp);
+      wet.connect(hallFilter);
+      hallFilter.connect(delayL);
+      hallFilter.connect(delayR);
+      delayL.connect(fbR);
+      fbR.connect(delayR);
+      delayR.connect(fbL);
+      fbL.connect(delayL);
+      delayL.connect(merger, 0, 0);
+      delayR.connect(merger, 0, 1);
+      merger.connect(comp);
+
       comp.connect(master);
       master.connect(ctx.destination);
 
-      this.compressor = comp;
       this.dryGain = dry;
       this.wetGain = wet;
 
@@ -68,21 +91,23 @@ class PianoAudioEngine {
       const imag = new Float32Array([
         0,
         1.0,
-        0.52,
-        0.24,
-        0.13,
-        0.07,
-        0.035,
-        0.015,
-        0.008,
+        0.50,
+        0.22,
+        0.12,
+        0.06,
+        0.03,
+        0.014,
+        0.006,
       ]);
-      this.pianoWave = ctx.createPeriodicWave(real, imag, { disableNormalization: false });
+      this.pianoWave = ctx.createPeriodicWave(real, imag, {
+        disableNormalization: false,
+      });
 
-      const noiseLen = Math.floor(ctx.sampleRate * 0.035);
+      const noiseLen = Math.floor(ctx.sampleRate * 0.024);
       const nb = ctx.createBuffer(1, noiseLen, ctx.sampleRate);
       const ch = nb.getChannelData(0);
       for (let i = 0; i < noiseLen; i++) {
-        const env = Math.exp(-i / (ctx.sampleRate * 0.006));
+        const env = Math.exp(-i / (ctx.sampleRate * 0.005));
         ch[i] = (Math.random() * 2 - 1) * env;
       }
       this.noiseBuffer = nb;
@@ -102,27 +127,6 @@ class PianoAudioEngine {
     return this.ctx;
   }
 
-  private createHallImpulse(
-    ctx: AudioContext,
-    durationSec: number,
-    decay: number
-  ): AudioBuffer {
-    const length = Math.floor(ctx.sampleRate * durationSec);
-    const impulse = ctx.createBuffer(2, length, ctx.sampleRate);
-    for (let ch = 0; ch < 2; ch++) {
-      const data = impulse.getChannelData(ch);
-      let lp = 0;
-      for (let i = 0; i < length; i++) {
-        const t = i / length;
-        const env = Math.pow(1 - t, decay);
-        const white = (Math.random() * 2 - 1) * env;
-        lp = lp * 0.72 + white * 0.28;
-        data[i] = lp;
-      }
-    }
-    return impulse;
-  }
-
   public unlock(): void {
     this.ensureContext();
   }
@@ -132,9 +136,42 @@ class PianoAudioEngine {
     if (!down) {
       for (const [key, voice] of this.activeVoices.entries()) {
         if (voice.sustained) {
-          voice.stop(0.32);
           this.activeVoices.delete(key);
+          voice.stop(0.28);
         }
+      }
+    }
+  }
+
+  private enforcePolyphonyLimits(midi: number): void {
+    // 1. Cap overlapping voices on exact same pitch (rapid repeats)
+    const sameMidiVoices: ActiveVoice[] = [];
+    for (const v of this.activeVoices.values()) {
+      if (v.midi === midi) sameMidiVoices.push(v);
+    }
+    if (sameMidiVoices.length >= MAX_SAME_MIDI_VOICES) {
+      sameMidiVoices.sort((a, b) => a.createdAtMs - b.createdAtMs);
+      const toSteal = sameMidiVoices.slice(
+        0,
+        sameMidiVoices.length - MAX_SAME_MIDI_VOICES + 1
+      );
+      for (const v of toSteal) {
+        this.activeVoices.delete(v.keyId);
+        v.stop(0.035);
+      }
+    }
+
+    // 2. Cap total active voices cleanly so tablet CPU never drops frames or crackles
+    if (this.activeVoices.size >= MAX_POLYPHONY) {
+      const oldest = Array.from(this.activeVoices.values()).sort(
+        (a, b) => a.createdAtMs - b.createdAtMs
+      );
+      const excess = this.activeVoices.size - MAX_POLYPHONY + 1;
+      for (let i = 0; i < excess; i++) {
+        const victim = oldest[i];
+        if (!victim) break;
+        this.activeVoices.delete(victim.keyId);
+        victim.stop(0.04);
       }
     }
   }
@@ -152,76 +189,66 @@ class PianoAudioEngine {
 
     const prev = this.activeVoices.get(keyId);
     if (prev) {
-      prev.stop(0.05);
       this.activeVoices.delete(keyId);
+      prev.stop(0.035);
     }
+
+    this.enforcePolyphonyLimits(midi);
 
     const startTime = ctx.currentTime + Math.max(0, delaySec);
     const freq = 440 * Math.pow(2, (midi - 69) / 12);
     const velNorm = Math.max(0.08, Math.min(1, velocity / 127));
 
-    const registerBalance =
-      midi < 48 ? 1.12 : midi > 84 ? 0.78 : 1.0;
-    const peakGain = velNorm * 0.26 * volumeMultiplier * registerBalance;
-    const decayTime = Math.max(1.2, 4.8 - ((midi - 21) / 87) * 3.1);
+    const registerBalance = midi < 48 ? 1.08 : midi > 84 ? 0.76 : 1.0;
+    const peakGain = velNorm * 0.24 * volumeMultiplier * registerBalance;
+    const decayTime = Math.max(1.0, 4.2 - ((midi - 21) / 87) * 2.8);
 
     const voiceGain = ctx.createGain();
     voiceGain.gain.setValueAtTime(0.0001, startTime);
-    voiceGain.gain.linearRampToValueAtTime(peakGain, startTime + 0.006);
+    voiceGain.gain.linearRampToValueAtTime(peakGain, startTime + 0.005);
     voiceGain.gain.exponentialRampToValueAtTime(
-      Math.max(0.0001, peakGain * 0.42),
-      startTime + 0.18
+      Math.max(0.0001, peakGain * 0.40),
+      startTime + 0.16
     );
     voiceGain.gain.exponentialRampToValueAtTime(0.0001, startTime + decayTime);
 
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.Q.value = 0.7;
-    const startCutoff = Math.min(
-      9500,
-      Math.max(900, freq * (3.2 + velNorm * 5.2))
-    );
-    const sustainCutoff = Math.min(4200, Math.max(320, freq * 2.1));
+    filter.Q.value = 0.65;
+    const startCutoff = Math.min(9000, Math.max(850, freq * (3.1 + velNorm * 4.8)));
+    const sustainCutoff = Math.min(3800, Math.max(300, freq * 2.0));
     filter.frequency.setValueAtTime(startCutoff, startTime);
     filter.frequency.exponentialRampToValueAtTime(
       sustainCutoff,
-      startTime + Math.min(1.4, decayTime * 0.45)
+      startTime + Math.min(1.2, decayTime * 0.42)
     );
 
     const pan = ctx.createStereoPanner();
-    pan.pan.value = Math.max(-0.48, Math.min(0.48, ((midi - 64) / 44) * 0.48));
+    pan.pan.value = Math.max(-0.45, Math.min(0.45, ((midi - 64) / 44) * 0.45));
 
     const oscA = ctx.createOscillator();
     oscA.setPeriodicWave(this.pianoWave);
     oscA.frequency.setValueAtTime(freq, startTime);
-    oscA.detune.value = -1.6;
+    oscA.detune.value = -1.4;
 
     const oscB = ctx.createOscillator();
     oscB.setPeriodicWave(this.pianoWave);
     oscB.frequency.setValueAtTime(freq, startTime);
-    oscB.detune.value = +1.8;
-
-    const bodyOsc = ctx.createOscillator();
-    bodyOsc.type = 'sine';
-    bodyOsc.frequency.setValueAtTime(freq, startTime);
-    const bodyGain = ctx.createGain();
-    bodyGain.gain.value = 0.34;
+    oscB.detune.value = +1.5;
 
     oscA.connect(filter);
     oscB.connect(filter);
-    bodyOsc.connect(bodyGain);
-    bodyGain.connect(filter);
 
     let noiseSrc: AudioBufferSourceNode | null = null;
-    if (this.noiseBuffer) {
+    if (this.noiseBuffer && velNorm > 0.25) {
       noiseSrc = ctx.createBufferSource();
       noiseSrc.buffer = this.noiseBuffer;
       const hammerFilter = ctx.createBiquadFilter();
       hammerFilter.type = 'bandpass';
-      hammerFilter.frequency.value = Math.min(3200, Math.max(240, freq * 2.2));
-      hammerFilter.Q.value = 1.4;
+      hammerFilter.frequency.value = Math.min(3000, Math.max(240, freq * 2.1));
+      hammerFilter.Q.value = 1.3;
       const hammerGain = ctx.createGain();
-      hammerGain.gain.value = peakGain * 0.28 * velNorm;
+      hammerGain.gain.value = peakGain * 0.22 * velNorm;
       noiseSrc.connect(hammerFilter);
       hammerFilter.connect(hammerGain);
       hammerGain.connect(voiceGain);
@@ -235,34 +262,77 @@ class PianoAudioEngine {
 
     oscA.start(startTime);
     oscB.start(startTime);
-    bodyOsc.start(startTime);
+    oscA.stop(startTime + decayTime + 0.08);
+    oscB.stop(startTime + decayTime + 0.08);
 
     let stopped = false;
-    const stop = (releaseSec = 0.28) => {
-      if (stopped) return;
-      stopped = true;
-      const t = Math.max(ctx.currentTime, startTime);
-      voiceGain.gain.cancelScheduledValues(t);
-      voiceGain.gain.setValueAtTime(Math.max(0.0001, voiceGain.gain.value), t);
-      voiceGain.gain.exponentialRampToValueAtTime(0.0001, t + releaseSec);
-      setTimeout(() => {
-        try {
-          oscA.stop();
-          oscB.stop();
-          bodyOsc.stop();
-          noiseSrc?.stop();
-          pan.disconnect();
-        } catch {
-          // Already stopped
-        }
-      }, Math.max(0, (t - ctx.currentTime + releaseSec) * 1000 + 50));
+    let autoStopTimer: number | null = null;
+
+    const cleanupNodes = () => {
+      try {
+        oscA.disconnect();
+        oscB.disconnect();
+        filter.disconnect();
+        voiceGain.disconnect();
+        pan.disconnect();
+      } catch {
+        // Already cleaned up
+      }
+      const cur = this.activeVoices.get(keyId);
+      if (cur && cur.stop === stop) {
+        this.activeVoices.delete(keyId);
+      }
     };
 
-    this.activeVoices.set(keyId, { stop, sustained: false });
+    oscA.onended = cleanupNodes;
+
+    const stop = (releaseSec = 0.24) => {
+      if (stopped) return;
+      stopped = true;
+      if (autoStopTimer !== null) {
+        window.clearTimeout(autoStopTimer);
+        autoStopTimer = null;
+      }
+
+      const now = ctx.currentTime;
+      const releaseStart = Math.max(now, startTime);
+      const tau = Math.max(0.012, releaseSec / 3.5);
+
+      try {
+        voiceGain.gain.cancelScheduledValues(releaseStart);
+        // Safe exponential decay using setTargetAtTime — never pops or clicks mid-ramp!
+        voiceGain.gain.setTargetAtTime(0.00001, releaseStart, tau);
+        const stopAt = releaseStart + releaseSec + 0.04;
+        oscA.stop(stopAt);
+        oscB.stop(stopAt);
+        if (noiseSrc) {
+          try {
+            noiseSrc.stop(stopAt);
+          } catch {
+            // Already ended
+          }
+        }
+      } catch {
+        cleanupNodes();
+      }
+    };
+
+    const voice: ActiveVoice = {
+      keyId,
+      midi,
+      createdAtMs: performance.now(),
+      sustained: false,
+      stop,
+    };
+
+    this.activeVoices.set(keyId, voice);
 
     if (autoStopSec !== undefined && autoStopSec > 0) {
-      setTimeout(() => {
-        this.releaseNote(keyId);
+      autoStopTimer = window.setTimeout(() => {
+        autoStopTimer = null;
+        if (this.activeVoices.get(keyId) === voice) {
+          this.releaseNote(keyId);
+        }
       }, (Math.max(0, delaySec) + autoStopSec) * 1000);
     }
   }
@@ -274,15 +344,16 @@ class PianoAudioEngine {
       voice.sustained = true;
       return;
     }
-    voice.stop(0.28);
     this.activeVoices.delete(keyId);
+    voice.stop(0.24);
   }
 
   public stopAll(): void {
-    for (const voice of this.activeVoices.values()) {
-      voice.stop(0.08);
-    }
+    const voices = Array.from(this.activeVoices.values());
     this.activeVoices.clear();
+    for (const voice of voices) {
+      voice.stop(0.06);
+    }
   }
 
   public playMetronomeClick(accent: boolean, delaySec = 0): void {
@@ -295,12 +366,20 @@ class PianoAudioEngine {
     osc.type = 'triangle';
     osc.frequency.setValueAtTime(accent ? 1240 : 860, startTime);
     osc.frequency.exponentialRampToValueAtTime(accent ? 620 : 440, startTime + 0.03);
-    gain.gain.setValueAtTime(accent ? 0.22 : 0.12, startTime);
+    gain.gain.setValueAtTime(accent ? 0.20 : 0.11, startTime);
     gain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.045);
     osc.connect(gain);
     gain.connect(this.dryGain);
     osc.start(startTime);
     osc.stop(startTime + 0.05);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        gain.disconnect();
+      } catch {
+        // ignore
+      }
+    };
   }
 }
 

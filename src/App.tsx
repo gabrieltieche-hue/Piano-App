@@ -180,6 +180,8 @@ export default function App() {
   const bannerTimerRef = useRef<number | null>(null);
   const micHoldExpiryRef = useRef<Map<number, number>>(new Map());
   const latchedWaitMicMidisRef = useRef<Set<number>>(new Set());
+  const userHeldMidisRef = useRef<Set<number>>(new Set());
+  const downKeysRef = useRef<Set<string>>(new Set());
 
   const activePiece = useMemo(
     () => pieces.find((p) => p.id === activePieceId) ?? pieces[0],
@@ -351,14 +353,31 @@ export default function App() {
     [activePiece.bpm, activePiece.timeSignature]
   );
 
+  const closeAllLiveNotes = useCallback((clearKeys = true) => {
+    const nowReal = performance.now();
+    for (const ln of playbackRef.current.liveNotes) {
+      if (ln.endRealMs === null) {
+        ln.endRealMs = nowReal;
+      }
+    }
+    if (clearKeys) {
+      userHeldMidisRef.current.clear();
+      micHoldExpiryRef.current.clear();
+      micAudioInputService.resetFreeTracking();
+      playbackRef.current.activeHeldMidis.clear();
+      setActiveHeldMidis(new Set());
+    }
+  }, []);
+
   const stopPlayback = useCallback(() => {
     clearPreCount();
     playbackRef.current.isPlaying = false;
     setIsPlaying(false);
     setIsPausedByWait(false);
     setMetronomeVisualBeat(null);
+    closeAllLiveNotes(true);
     audioEngine.stopAll();
-  }, [clearPreCount]);
+  }, [clearPreCount, closeAllLiveNotes]);
 
   const startPlayback = useCallback(
     (withPauseSec = 0) => {
@@ -473,11 +492,17 @@ export default function App() {
     (midi: number, velocity: number, source: 'midi' | 'mic' | 'touch') => {
       if (midi < 21 || midi > 108) return;
 
-      if (source === 'touch' && !midiStatus.connected && !micStatus.active) {
-        audioEngine.unlock();
-        audioEngine.playNote(`user-${midi}`, midi, velocity, 0.9);
+      if (source === 'touch') {
+        if (!midiStatus.connected) {
+          audioEngine.unlock();
+          audioEngine.playNote(`user-${midi}`, midi, velocity, 0.9);
+          if (micStatus.active) {
+            micAudioInputService.notifySynthPlayback(320);
+          }
+        }
       }
 
+      userHeldMidisRef.current.add(midi);
       playbackRef.current.activeHeldMidis.add(midi);
       setActiveHeldMidis(new Set(playbackRef.current.activeHeldMidis));
 
@@ -578,9 +603,10 @@ export default function App() {
 
   const handleUserKeyOff = useCallback(
     (midi: number, source: 'midi' | 'mic' | 'touch') => {
-      if (source === 'touch' && !midiStatus.connected && !micStatus.active) {
+      if (source === 'touch' && !midiStatus.connected) {
         audioEngine.releaseNote(`user-${midi}`);
       }
+      userHeldMidisRef.current.delete(midi);
       playbackRef.current.activeHeldMidis.delete(midi);
       setActiveHeldMidis(new Set(playbackRef.current.activeHeldMidis));
 
@@ -591,7 +617,7 @@ export default function App() {
         }
       }
     },
-    [micStatus.active, midiStatus.connected]
+    [midiStatus.connected]
   );
 
   const keyOnRef = useRef(handleUserKeyOn);
@@ -614,9 +640,19 @@ export default function App() {
     return () => webMidiService.dispose();
   }, []);
 
-  // Computer keyboard fallback
+  // Computer keyboard fallback (ref-backed to prevent stuck keys across re-renders or blur)
   useEffect(() => {
-    const downKeys = new Set<string>();
+    const releaseAllComputerKeys = () => {
+      if (downKeysRef.current.size === 0) return;
+      for (const key of downKeysRef.current) {
+        const midi = KEY_TO_MIDI[key];
+        if (midi !== undefined) {
+          keyOffRef.current(midi, 'touch');
+        }
+      }
+      downKeysRef.current.clear();
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (
         e.target instanceof HTMLInputElement ||
@@ -636,23 +672,25 @@ export default function App() {
         return;
       }
       const key = e.key.toLowerCase();
-      if (KEY_TO_MIDI[key] !== undefined && !downKeys.has(key)) {
-        downKeys.add(key);
+      if (KEY_TO_MIDI[key] !== undefined && !downKeysRef.current.has(key)) {
+        downKeysRef.current.add(key);
         keyOnRef.current(KEY_TO_MIDI[key], 90, 'touch');
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       const key = e.key.toLowerCase();
-      if (KEY_TO_MIDI[key] !== undefined) {
-        downKeys.delete(key);
+      if (KEY_TO_MIDI[key] !== undefined && downKeysRef.current.has(key)) {
+        downKeysRef.current.delete(key);
         keyOffRef.current(KEY_TO_MIDI[key], 'touch');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', releaseAllComputerKeys);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', releaseAllComputerKeys);
     };
   }, [isLocked, isLoopPausing, practiceMode, preCountDisplay, startPlayback, stopPlayback]);
 
@@ -705,8 +743,13 @@ export default function App() {
       const tempoScale = tp.tempoPercent / 100;
       pb.tempoScale = tempoScale;
 
-      // Prune old finished live ribbon notes (> 18s old) so memory never grows
+      // Safety invariant: never allow dangling open liveNotes when pitch is not actually held!
       if (pb.liveNotes.length > 0) {
+        for (const ln of pb.liveNotes) {
+          if (ln.endRealMs === null && !userHeldMidisRef.current.has(ln.midi)) {
+            ln.endRealMs = nowMs;
+          }
+        }
         const hasExpired = pb.liveNotes.some(
           (ln) => ln.endRealMs !== null && nowMs - ln.endRealMs > 16000
         );
@@ -720,13 +763,19 @@ export default function App() {
         }
       }
 
-      // Expire temporary visual key flash highlights generated by mic attack detection
+      // Expire temporary visual key flash highlights generated by Wait/Rhythm mic triggers
       if (tp.micActive && micHoldExpiryRef.current.size > 0) {
         let expiredAny = false;
         for (const [m, exp] of micHoldExpiryRef.current.entries()) {
           if (nowMs >= exp) {
             micHoldExpiryRef.current.delete(m);
+            userHeldMidisRef.current.delete(m);
             pb.activeHeldMidis.delete(m);
+            for (const ln of pb.liveNotes) {
+              if (ln.midi === m && ln.endRealMs === null) {
+                ln.endRealMs = nowMs;
+              }
+            }
             expiredAny = true;
           }
         }
@@ -736,16 +785,18 @@ export default function App() {
       }
 
       // Acoustic Microphone Polling:
-      // 1) Free-Play / Écoute chromatic mode when playing without imposed notes
+      // 1) Free-Play / Écoute polyphonic mode with explicit onsets AND releases
       // 2) Partition-guided Wait / Rhythm mode with Wait-chord latching!
       let latestMicLevel = 0;
       if (tp.micActive && !tp.midiConnected) {
         if (tp.practiceMode === 'free' || (tp.practiceMode === 'listen' && !pb.isPlaying)) {
-          const freeMic = micAudioInputService.pollFreeChromaticNote();
-          latestMicLevel = freeMic.liveLevel;
-          if (freeMic.activeMidi !== null && freeMic.isNewOnset) {
-            micHoldExpiryRef.current.set(freeMic.activeMidi, nowMs + 320);
-            keyOnRef.current(freeMic.activeMidi, 92, 'mic');
+          const freeMic = micAudioInputService.pollFreePolyphonicNotes();
+          if (freeMic.liveLevel > 0) latestMicLevel = freeMic.liveLevel;
+          for (const relMidi of freeMic.releases) {
+            keyOffRef.current(relMidi, 'mic');
+          }
+          for (const onsetMidi of freeMic.onsets) {
+            keyOnRef.current(onsetMidi, 92, 'mic');
           }
         } else if (pb.isPlaying && (tp.practiceMode === 'wait' || tp.practiceMode === 'rhythm')) {
           const lookWindow =
@@ -927,6 +978,9 @@ export default function App() {
                   0,
                   (n.time - pb.currentTime) / Math.max(0.1, tempoScale)
                 );
+                if (tp.micActive) {
+                  micAudioInputService.notifySynthPlayback(320);
+                }
                 audioEngine.playNote(
                   `auto-${n.id}`,
                   n.midi,
@@ -1049,7 +1103,7 @@ export default function App() {
         }
 
         if (pb.isPlaying && tp.practiceMode === 'listen') {
-          const lit = new Set<number>();
+          const lit = new Set<number>(userHeldMidisRef.current);
           for (const n of tp.activePiece.notes) {
             if (
               isHandActive(n.hand, tp.settings.handMode) &&

@@ -1,10 +1,12 @@
 import {
   buildCalibrationFromMeasurements,
   computeRms,
+  createFreePlayTrackerState,
   DEFAULT_CALIBRATION,
-  detectChromaticNoteFromAudio,
   detectExpectedNotesFromAudio,
+  detectPolyphonicFreeNotesFromAudio,
   type CalibrationProfile,
+  type FreePlayTrackerState,
 } from '../utils/acousticPitchEngine';
 import { audioEngine } from './audioEngine';
 
@@ -37,9 +39,8 @@ export function saveCalibration(profile: CalibrationProfile): void {
 }
 
 /**
- * Captures raw mono microphone audio using the single shared AudioContext
- * (preventing Android audio profile switching / sample-rate resets).
- * Supports both partition-guided 8192-sample detection and chromatic Free-Play pitch detection.
+ * Captures raw mono microphone audio using the single shared AudioContext.
+ * Supports both partition-guided 8192-sample detection and polyphonic Free-Play detection.
  */
 class MicAudioInputService {
   private sourceNode: MediaStreamAudioSourceNode | null = null;
@@ -49,8 +50,9 @@ class MicAudioInputService {
   private calibration: CalibrationProfile = loadSavedCalibration();
   private previousEnergies = new Map<number, number>();
   private lastTriggerTimesMs = new Map<number, number>();
-  private lastFreeMidi: number | null = null;
-  private lastFreeTriggerMs = 0;
+  private freeTracker: FreePlayTrackerState = createFreePlayTrackerState();
+  private lastFreePollMs = 0;
+  private synthMuteUntilMs = 0;
   private active = false;
   private calibrated = false;
   private sampleRate = 48000;
@@ -78,6 +80,20 @@ class MicAudioInputService {
 
   public resetTargetTracking(): void {
     this.previousEnergies.clear();
+  }
+
+  public resetFreeTracking(): number[] {
+    const stuckActive = Array.from(this.freeTracker.activeNotes.keys());
+    this.freeTracker = createFreePlayTrackerState();
+    this.lastFreePollMs = 0;
+    return stuckActive;
+  }
+
+  /**
+   * Temporarily suppresses mic onset triggers when tablet speakers emit demo notes.
+   */
+  public notifySynthPlayback(durationMs = 240): void {
+    this.synthMuteUntilMs = Math.max(this.synthMuteUntilMs, performance.now() + durationMs);
   }
 
   public async start(): Promise<MicInputStatus> {
@@ -116,7 +132,6 @@ class MicAudioInputService {
         video: false,
       });
 
-      // Reuse shared AudioContext from audioEngine so Android keeps one consistent profile
       const ctx = audioEngine.getSharedContext();
       if (!ctx) {
         stream.getTracks().forEach((t) => t.stop());
@@ -128,7 +143,6 @@ class MicAudioInputService {
 
       const source = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
-      // 8192 samples (~170ms at 48kHz) resolves low bass notes cleanly while sliding every frame
       analyser.fftSize = 8192;
       analyser.smoothingTimeConstant = 0;
 
@@ -144,8 +158,8 @@ class MicAudioInputService {
       this.active = true;
       this.previousEnergies.clear();
       this.lastTriggerTimesMs.clear();
-      this.lastFreeMidi = null;
-      this.lastFreeTriggerMs = 0;
+      this.freeTracker = createFreePlayTrackerState();
+      this.lastFreePollMs = 0;
 
       try {
         if (localStorage.getItem(CALIBRATION_STORAGE_KEY)) {
@@ -196,7 +210,7 @@ class MicAudioInputService {
     this.active = false;
     this.previousEnergies.clear();
     this.lastTriggerTimesMs.clear();
-    this.lastFreeMidi = null;
+    this.freeTracker = createFreePlayTrackerState();
   }
 
   public sampleCurrentRms(): number {
@@ -233,6 +247,12 @@ class MicAudioInputService {
     this.analyser.getFloatTimeDomainData(this.timeDomainBuffer);
     const nowMs = performance.now();
 
+    if (nowMs < this.synthMuteUntilMs) {
+      const rms = computeRms(this.timeDomainBuffer, 2048);
+      const peakRef = Math.max(0.05, this.calibration.pianoPeakRms);
+      return { triggeredMidis: [], liveLevel: Math.min(1, rms / peakRef) };
+    }
+
     const result = detectExpectedNotesFromAudio({
       samples: this.timeDomainBuffer,
       sampleRate: this.sampleRate,
@@ -252,51 +272,65 @@ class MicAudioInputService {
     }
 
     const peakRef = Math.max(0.05, this.calibration.pianoPeakRms);
-    const liveLevel = Math.min(1, result.currentRms / peakRef);
-
     return {
       triggeredMidis: result.triggeredMidis,
-      liveLevel,
+      liveLevel: Math.min(1, result.currentRms / peakRef),
     };
   }
 
   /**
-   * Free-play chromatic detection when playing without an imposed score.
+   * Polyphonic Free-Play chromatic detection with onset + release tracking (~36 Hz cadence).
    */
-  public pollFreeChromaticNote(): {
-    activeMidi: number | null;
-    isNewOnset: boolean;
+  public pollFreePolyphonicNotes(): {
+    onsets: number[];
+    releases: number[];
+    activeMidis: number[];
     liveLevel: number;
   } {
     if (!this.active || !this.analyser || !this.timeDomainBuffer) {
-      return { activeMidi: null, isNewOnset: false, liveLevel: 0 };
+      return { onsets: [], releases: [], activeMidis: [], liveLevel: 0 };
     }
 
-    this.analyser.getFloatTimeDomainData(this.timeDomainBuffer);
     const nowMs = performance.now();
+    // ~26ms polling cadence keeps 8192 FFT light on tablet CPUs while staying < 30ms responsive
+    if (nowMs - this.lastFreePollMs < 26) {
+      return {
+        onsets: [],
+        releases: [],
+        activeMidis: Array.from(this.freeTracker.activeNotes.keys()),
+        liveLevel: 0,
+      };
+    }
+    this.lastFreePollMs = nowMs;
 
-    const res = detectChromaticNoteFromAudio({
+    this.analyser.getFloatTimeDomainData(this.timeDomainBuffer);
+
+    if (nowMs < this.synthMuteUntilMs) {
+      const releases = this.resetFreeTracking();
+      const rms = computeRms(this.timeDomainBuffer, 2048);
+      const peakRef = Math.max(0.05, this.calibration.pianoPeakRms);
+      return {
+        onsets: [],
+        releases,
+        activeMidis: [],
+        liveLevel: Math.min(1, rms / peakRef),
+      };
+    }
+
+    const res = detectPolyphonicFreeNotesFromAudio({
       samples: this.timeDomainBuffer,
       sampleRate: this.sampleRate,
       calibration: this.calibration,
-      previousMidi: this.lastFreeMidi,
-      lastTriggerTimeMs: this.lastFreeTriggerMs,
+      state: this.freeTracker,
       nowMs,
+      maxPolyphony: 4,
     });
-
-    if (res.midi !== null) {
-      if (res.isNewOnset) {
-        this.lastFreeTriggerMs = nowMs;
-      }
-      this.lastFreeMidi = res.midi;
-    } else {
-      this.lastFreeMidi = null;
-    }
 
     const peakRef = Math.max(0.05, this.calibration.pianoPeakRms);
     return {
-      activeMidi: res.midi,
-      isNewOnset: res.isNewOnset,
+      onsets: res.onsets,
+      releases: res.releases,
+      activeMidis: res.activeMidis,
       liveLevel: Math.min(1, res.rms / peakRef),
     };
   }

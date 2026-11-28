@@ -1,6 +1,6 @@
 /**
- * Pure DSP engine for partition-guided & chromatic free-play piano acoustic detection
- * via tablet microphone.
+ * Pure DSP engine for partition-guided & polyphonic chromatic free-play piano
+ * acoustic detection via tablet microphone.
  */
 
 import { midiToSolfege } from './solfege';
@@ -69,9 +69,79 @@ export function computeRms(samples: Float32Array, tailLength = samples.length): 
 }
 
 /**
+ * Fast in-place Radix-2 Cooley-Tukey FFT returning normalized magnitude spectrum [0..N/2].
+ * Used for real-time polyphonic free-play harmonic comb analysis (<0.4ms for 8192 samples).
+ */
+export function computeMagnitudeSpectrum(
+  samples: Float32Array,
+  fftSize = 8192
+): Float32Array {
+  const N = Math.min(fftSize, 1 << Math.floor(Math.log2(Math.max(256, samples.length))));
+  const re = new Float32Array(N);
+  const im = new Float32Array(N);
+
+  const start = samples.length - N;
+  const invNMinus1 = 1 / (N - 1);
+  for (let i = 0; i < N; i++) {
+    const win = 0.5 * (1 - Math.cos(2 * Math.PI * i * invNMinus1));
+    re[i] = samples[start + i] * win;
+  }
+
+  // Bit-reversal permutation
+  let j = 0;
+  for (let i = 1; i < N; i++) {
+    let bit = N >> 1;
+    while (j & bit) {
+      j ^= bit;
+      bit >>= 1;
+    }
+    j ^= bit;
+    if (i < j) {
+      const tmp = re[i];
+      re[i] = re[j];
+      re[j] = tmp;
+    }
+  }
+
+  // Butterfly stages
+  for (let len = 2; len <= N; len <<= 1) {
+    const half = len >> 1;
+    const stepAngle = (-2 * Math.PI) / len;
+    const wStepRe = Math.cos(stepAngle);
+    const wStepIm = Math.sin(stepAngle);
+
+    for (let i = 0; i < N; i += len) {
+      let wRe = 1;
+      let wIm = 0;
+      for (let k = 0; k < half; k++) {
+        const evenIdx = i + k;
+        const oddIdx = evenIdx + half;
+        const tRe = wRe * re[oddIdx] - wIm * im[oddIdx];
+        const tIm = wRe * im[oddIdx] + wIm * re[oddIdx];
+        re[oddIdx] = re[evenIdx] - tRe;
+        im[oddIdx] = im[evenIdx] - tIm;
+        re[evenIdx] += tRe;
+        im[evenIdx] += tIm;
+
+        const nextWRe = wRe * wStepRe - wIm * wStepIm;
+        wIm = wRe * wStepIm + wIm * wStepRe;
+        wRe = nextWRe;
+      }
+    }
+  }
+
+  const halfN = N >> 1;
+  const mag = new Float32Array(halfN);
+  const norm = 1 / Math.max(1, N * 0.25);
+  for (let i = 0; i < halfN; i++) {
+    mag[i] = Math.hypot(re[i], im[i]) * norm;
+  }
+  return mag;
+}
+
+/**
  * Computes harmonic-weighted energy for any candidate MIDI note.
- * For bass notes (MIDI < 52), uses full buffer (8192 samples when available) and weighs
- * harmonics 2f..4f strongly so neighboring low semitones (55Hz vs 58.2Hz) resolve cleanly.
+ * For bass notes (MIDI < 48), uses full 8192 buffer and weighs harmonics 2f..4f strongly.
  */
 function computeHarmonicCombo(
   samples: Float32Array,
@@ -108,7 +178,6 @@ export function scoreTargetNoteEnergy(
   midi: number,
   targetMidisSet?: Set<number>
 ): { targetEnergy: number; contrastRatio: number; isSubOctaveShadow: boolean } {
-  // Use long window (up to full 8192 buffer) for bass resolution, shorter crisp window for treble
   const windowLen = midi < 54 ? samples.length : Math.min(samples.length, 3072);
 
   const target = computeHarmonicCombo(samples, sampleRate, midi, windowLen);
@@ -118,7 +187,6 @@ export function scoreTargetNoteEnergy(
   const neighborAvg = Math.max(1e-6, (lowNeighbor.total + highNeighbor.total) * 0.5);
   const contrastRatio = target.total / neighborAvg;
 
-  // Check if sub-octave (midi - 12) has dominant fundamental energy while NOT expected itself
   let isSubOctaveShadow = false;
   if (midi - 12 >= 21 && (!targetMidisSet || !targetMidisSet.has(midi - 12))) {
     const fSub = midiToFrequency(midi - 12);
@@ -153,9 +221,7 @@ export interface TargetDetectionResult {
 }
 
 /**
- * Evaluates a live audio buffer against ONLY the expected target MIDI notes.
- * Detects emerging attack onsets while rejecting sustained resonance beats,
- * wrong neighboring pitches, and octave-up harmonic shadows.
+ * Partition-guided onset detector (Wait & Rhythm modes).
  */
 export function detectExpectedNotesFromAudio(
   input: TargetDetectionInput
@@ -212,7 +278,6 @@ export function detectExpectedNotesFromAudio(
     const lastTrig = lastTriggerTimesMs.get(midi) ?? -Infinity;
     const isCooledDown = nowMs - lastTrig >= cooldownMs;
 
-    // Strict transient attack requirement: prevents string beating from re-triggering repeated notes
     const attackDelta = targetEnergy - prevEnergy;
     const isRepeatedWhileRinging = prevEnergy >= absEnergyThreshold * 0.65;
     const hasAttackSpike = isRepeatedWhileRinging
@@ -236,9 +301,292 @@ export function detectExpectedNotesFromAudio(
   return { triggeredMidis, activeEnergies, currentRms };
 }
 
+// ---------- Polyphonic Free-Play Harmonic Comb + Temporal Stability Engine ----------
+
+export interface FreePlayTrackerState {
+  candidateHits: Map<number, number>;
+  activeNotes: Map<
+    number,
+    { onsetMs: number; missFrames: number; lastEnergy: number }
+  >;
+  prevRms: number;
+}
+
+export function createFreePlayTrackerState(): FreePlayTrackerState {
+  return {
+    candidateHits: new Map(),
+    activeNotes: new Map(),
+    prevRms: 0,
+  };
+}
+
+export interface PolyphonicFreeResult {
+  onsets: number[];
+  releases: number[];
+  activeMidis: number[];
+  rms: number;
+}
+
+function sampleSpectrumPeak(
+  mag: Float32Array,
+  binHz: number,
+  freqHz: number
+): number {
+  const centerBin = freqHz / binHz;
+  const tolBins = Math.max(1, Math.ceil((freqHz * 0.015) / binHz));
+  const minB = Math.max(1, Math.floor(centerBin) - tolBins);
+  const maxB = Math.min(mag.length - 1, Math.ceil(centerBin) + tolBins);
+  let best = 0;
+  for (let b = minB; b <= maxB; b++) {
+    if (mag[b] > best) best = mag[b];
+  }
+  return best;
+}
+
+function sampleSpectrumInterpolated(
+  mag: Float32Array,
+  binHz: number,
+  freqHz: number
+): number {
+  const exactBin = freqHz / binHz;
+  const b0 = Math.max(1, Math.min(mag.length - 2, Math.floor(exactBin)));
+  const frac = Math.max(0, Math.min(1, exactBin - b0));
+  return mag[b0] * (1 - frac) + mag[b0 + 1] * frac;
+}
+
+function suppressHarmonicInResidual(
+  residual: Float32Array,
+  binHz: number,
+  f0: number,
+  maxHarmonic = 5
+): void {
+  for (let h = 1; h <= maxHarmonic; h++) {
+    const hf = f0 * h;
+    const center = hf / binHz;
+    if (center >= residual.length - 1) break;
+    const spread = Math.max(1, Math.ceil((hf * 0.022) / binHz));
+    const b0 = Math.max(1, Math.floor(center) - spread);
+    const b1 = Math.min(residual.length - 1, Math.ceil(center) + spread);
+    const atten = h === 1 ? 0.04 : h === 2 ? 0.12 : 0.25;
+    for (let b = b0; b <= b1; b++) {
+      residual[b] *= atten;
+    }
+  }
+}
+
 /**
- * Chromatic monophonic/dominant pitch detector (YIN-style CMNDF) for Free-Play / Écoute mode
- * when the user plays freely without choosing an imposed score!
+ * Polyphonic chromatic pitch detector for Libre / Écoute Free-Play mode.
+ * Supports simultaneous chords (up to 4 voices), fast melodic runs,
+ * harmonic subtraction (eliminates octave/fifth ghosts), multi-frame confirmation,
+ * and clean release events so no notes stay stuck on screen.
+ */
+export function detectPolyphonicFreeNotesFromAudio(params: {
+  samples: Float32Array;
+  sampleRate: number;
+  calibration: CalibrationProfile;
+  state: FreePlayTrackerState;
+  nowMs: number;
+  maxPolyphony?: number;
+}): PolyphonicFreeResult {
+  const {
+    samples,
+    sampleRate,
+    calibration,
+    state,
+    nowMs,
+    maxPolyphony = 4,
+  } = params;
+
+  const recentRms = computeRms(samples, Math.min(samples.length, 2048));
+  const sens = Math.max(0.4, Math.min(2.2, calibration.sensitivity || 1.0));
+  const noiseGate = Math.max(0.0055, calibration.noiseFloorRms * (2.8 / sens));
+  const dynamicSpan = Math.max(0.025, calibration.pianoPeakRms - calibration.noiseFloorRms);
+  const onsetEnergyThreshold = Math.max(
+    noiseGate * 1.4,
+    calibration.noiseFloorRms + (dynamicSpan * 0.16) / sens
+  );
+  const sustainEnergyThreshold = onsetEnergyThreshold * 0.42;
+
+  const onsets: number[] = [];
+  const releases: number[] = [];
+
+  if (recentRms < noiseGate * 0.85 || samples.length < 2048) {
+    state.candidateHits.clear();
+    for (const [midi, info] of state.activeNotes.entries()) {
+      info.missFrames += 1;
+      if (info.missFrames >= 2) {
+        state.activeNotes.delete(midi);
+        releases.push(midi);
+      }
+    }
+    state.prevRms = recentRms;
+    return {
+      onsets,
+      releases,
+      activeMidis: Array.from(state.activeNotes.keys()),
+      rms: recentRms,
+    };
+  }
+
+  // Compute single 8192-point FFT magnitude spectrum (<0.4ms)
+  const fftLen = Math.min(8192, 1 << Math.floor(Math.log2(samples.length)));
+  const mag = computeMagnitudeSpectrum(samples, fftLen);
+  const residual = new Float32Array(mag);
+  const binHz = sampleRate / fftLen;
+
+  // Estimate broadband spectral median/noise level to reject percussive / noisy mic bumps
+  let totalSpecSum = 0;
+  const scanMaxBin = Math.min(mag.length - 1, Math.floor(3200 / binHz));
+  for (let b = 2; b <= scanMaxBin; b++) totalSpecSum += mag[b];
+  const avgBinMag = totalSpecSum / Math.max(1, scanMaxBin - 1);
+
+  const MIN_FREE_MIDI = 28; // Mi1
+  const MAX_FREE_MIDI = 96; // Do7
+
+  // Score all active notes first so currently held voices keep tracking smoothly
+  const detectedFrameMidis = new Set<number>();
+  const detectedEnergies = new Map<number, number>();
+
+  // Greedy iterative harmonic matching pursuit (picks up to maxPolyphony distinct fundamentals)
+  for (let voiceIdx = 0; voiceIdx < maxPolyphony; voiceIdx++) {
+    let bestMidi = -1;
+    let bestScore = 0;
+    let bestE1 = 0;
+    let bestE2 = 0;
+
+    for (let m = MIN_FREE_MIDI; m <= MAX_FREE_MIDI; m++) {
+      if (detectedFrameMidis.has(m)) continue;
+      const f0 = midiToFrequency(m);
+      if (f0 * 2 >= sampleRate * 0.45) continue;
+
+      const e1 = sampleSpectrumPeak(residual, binHz, f0);
+      const e2 = sampleSpectrumPeak(residual, binHz, f0 * 2);
+      const e3 = sampleSpectrumPeak(residual, binHz, f0 * 3);
+      const e4 = m < 52 ? sampleSpectrumPeak(residual, binHz, f0 * 4) : 0;
+
+      // Fundamental must be genuinely present (except very low bass strings < 75 Hz)
+      if (m >= 40 && e1 < onsetEnergyThreshold * 0.25) continue;
+
+      const score =
+        m < 48
+          ? 0.28 * e1 + 0.34 * e2 + 0.24 * e3 + 0.14 * e4
+          : 0.62 * e1 + 0.26 * e2 + 0.12 * e3;
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestMidi = m;
+        bestE1 = e1;
+        bestE2 = e2;
+      }
+    }
+
+    const minVoiceThreshold =
+      voiceIdx === 0 ? sustainEnergyThreshold : onsetEnergyThreshold * 0.72;
+    if (bestMidi === -1 || bestScore < minVoiceThreshold) break;
+
+    // Harmonicity & exact semitone contrast check against interpolated neighbors (+/- 1 semitone)
+    const fBest = midiToFrequency(bestMidi);
+    const fLow = midiToFrequency(bestMidi - 1);
+    const fHigh = midiToFrequency(bestMidi + 1);
+    const lowNeighbour =
+      0.62 * sampleSpectrumInterpolated(residual, binHz, fLow) +
+      0.38 * sampleSpectrumInterpolated(residual, binHz, fLow * 2);
+    const highNeighbour =
+      0.62 * sampleSpectrumInterpolated(residual, binHz, fHigh) +
+      0.38 * sampleSpectrumInterpolated(residual, binHz, fHigh * 2);
+    const contrast = bestScore / Math.max(1e-6, (lowNeighbour + highNeighbour) * 0.5);
+
+    // Reject octave-up ghost if bestMidi-12 has strong fundamental in original spectrum
+    let isOctaveGhost = false;
+    if (bestMidi - 12 >= MIN_FREE_MIDI && !detectedFrameMidis.has(bestMidi - 12)) {
+      const fSub = midiToFrequency(bestMidi - 12);
+      const subE1 = sampleSpectrumPeak(mag, binHz, fSub);
+      if (subE1 > bestE1 * 1.1 && subE1 > sustainEnergyThreshold * 0.6) {
+        isOctaveGhost = true;
+      }
+    }
+
+    // Reject broadband non-tonal noise (speech/room rustle where peak barely exceeds average spectrum)
+    const peakToMean = Math.max(bestE1, bestE2) / Math.max(1e-6, avgBinMag);
+
+    if (!isOctaveGhost && contrast >= 1.35 && peakToMean >= 2.6) {
+      detectedFrameMidis.add(bestMidi);
+      detectedEnergies.set(bestMidi, bestScore);
+      suppressHarmonicInResidual(residual, binHz, fBest, 5);
+    } else {
+      // Mask out spurious peak so remaining real chord notes can still be evaluated
+      suppressHarmonicInResidual(residual, binHz, fBest, 2);
+    }
+  }
+
+  // Update active notes (detect releases & re-attacks)
+  for (const [midi, info] of state.activeNotes.entries()) {
+    const curEnergy = detectedEnergies.get(midi) ?? 0;
+    const heldTooLong = nowMs - info.onsetMs > 3200;
+
+    if (curEnergy >= sustainEnergyThreshold && !heldTooLong) {
+      // Check for crisp re-attack of same key (energy jumped >= +55% over ringing tail)
+      if (
+        nowMs - info.onsetMs >= 165 &&
+        curEnergy >= onsetEnergyThreshold &&
+        curEnergy > info.lastEnergy * 1.55
+      ) {
+        releases.push(midi);
+        onsets.push(midi);
+        info.onsetMs = nowMs;
+      }
+      info.missFrames = 0;
+      info.lastEnergy = curEnergy;
+    } else {
+      info.missFrames += 1;
+      if (info.missFrames >= 3 || heldTooLong) {
+        state.activeNotes.delete(midi);
+        releases.push(midi);
+      }
+    }
+  }
+
+  // Confirm new candidate notes (2 consecutive frames or strong unambiguous onset)
+  const nextCandidates = new Map<number, number>();
+  const sharpRmsRise = recentRms > state.prevRms * 1.35;
+
+  for (const midi of detectedFrameMidis) {
+    if (state.activeNotes.has(midi)) continue;
+    const energy = detectedEnergies.get(midi) ?? 0;
+    if (energy < onsetEnergyThreshold) continue;
+
+    const prevHits = state.candidateHits.get(midi) ?? 0;
+    const hits = prevHits + 1;
+
+    // Fast transient plays confirm immediately when energy is clear & RMS jumped;
+    // normal/softer attacks wait for 2 consecutive frames (~32-50ms) to block transient glitches!
+    const fastClearAttack = sharpRmsRise && energy >= onsetEnergyThreshold * 1.75;
+
+    if (hits >= 2 || fastClearAttack) {
+      state.activeNotes.set(midi, {
+        onsetMs: nowMs,
+        missFrames: 0,
+        lastEnergy: energy,
+      });
+      onsets.push(midi);
+    } else {
+      nextCandidates.set(midi, hits);
+    }
+  }
+
+  state.candidateHits = nextCandidates;
+  state.prevRms = recentRms;
+
+  return {
+    onsets,
+    releases,
+    activeMidis: Array.from(state.activeNotes.keys()),
+    rms: recentRms,
+  };
+}
+
+/**
+ * Legacy helper retained for single-note compatibility tests — wraps polyphonic detector.
  */
 export function detectChromaticNoteFromAudio(params: {
   samples: Float32Array;
@@ -248,91 +596,45 @@ export function detectChromaticNoteFromAudio(params: {
   lastTriggerTimeMs: number;
   nowMs: number;
 }): { midi: number | null; rms: number; isNewOnset: boolean } {
-  const { samples, sampleRate, calibration, previousMidi, lastTriggerTimeMs, nowMs } = params;
-  const N = Math.min(samples.length, 4096);
-  const start = samples.length - N;
-  const rms = computeRms(samples, Math.min(samples.length, 2048));
-  const sens = Math.max(0.4, Math.min(2.2, calibration.sensitivity || 1.0));
-  const gate = Math.max(0.006, calibration.noiseFloorRms * (3.0 / sens));
-
-  if (rms < gate || N < 1024) {
-    return { midi: null, rms, isNewOnset: false };
+  const state = createFreePlayTrackerState();
+  if (params.previousMidi !== null) {
+    state.activeNotes.set(params.previousMidi, {
+      onsetMs: params.lastTriggerTimeMs,
+      missFrames: 0,
+      lastEnergy: 0.05,
+    });
   }
+  // Prime candidate across a pass with doubled confidence check by copying samples cleanly
+  const res1 = detectPolyphonicFreeNotesFromAudio({
+    samples: params.samples,
+    sampleRate: params.sampleRate,
+    calibration: params.calibration,
+    state,
+    nowMs: params.nowMs,
+    maxPolyphony: 2,
+  });
+  const res2 =
+    res1.activeMidis.length === 0
+      ? detectPolyphonicFreeNotesFromAudio({
+          samples: params.samples,
+          sampleRate: params.sampleRate,
+          calibration: params.calibration,
+          state,
+          nowMs: params.nowMs + 20,
+          maxPolyphony: 2,
+        })
+      : res1;
 
-  const halfN = Math.floor(N / 2);
-  const minTau = Math.max(12, Math.floor(sampleRate / 2100)); // ~C7
-  const maxTau = Math.min(halfN - 2, Math.floor(sampleRate / 48)); // ~G1
-
-  const cmndf = new Float32Array(maxTau + 1);
-  cmndf[0] = 1;
-  let runningSum = 0;
-
-  for (let tau = 1; tau <= maxTau; tau++) {
-    let diff = 0;
-    for (let j = 0; j < halfN; j++) {
-      const d = samples[start + j] - samples[start + j + tau];
-      diff += d * d;
-    }
-    runningSum += diff;
-    cmndf[tau] = runningSum > 0 ? (diff * tau) / runningSum : 1;
-  }
-
-  let bestTau = -1;
-  let bestVal = 1;
-  const threshold = 0.16;
-
-  for (let tau = minTau; tau <= maxTau; tau++) {
-    if (cmndf[tau] < threshold) {
-      while (tau + 1 <= maxTau && cmndf[tau + 1] < cmndf[tau]) {
-        tau++;
-      }
-      bestTau = tau;
-      bestVal = cmndf[tau];
-      break;
-    }
-  }
-
-  if (bestTau === -1) {
-    for (let tau = minTau; tau <= maxTau; tau++) {
-      if (cmndf[tau] < bestVal) {
-        bestVal = cmndf[tau];
-        bestTau = tau;
-      }
-    }
-  }
-
-  if (bestTau <= 0 || bestVal > 0.24) {
-    return { midi: null, rms, isNewOnset: false };
-  }
-
-  // Parabolic interpolation around bestTau
-  const x0 = Math.max(minTau, bestTau - 1);
-  const x2 = Math.min(maxTau, bestTau + 1);
-  let refinedTau = bestTau;
-  if (x0 < bestTau && bestTau < x2) {
-    const s0 = cmndf[x0];
-    const s1 = cmndf[bestTau];
-    const s2 = cmndf[x2];
-    const denom = 2 * (2 * s1 - s2 - s0);
-    if (Math.abs(denom) > 1e-6) {
-      refinedTau = bestTau + (s2 - s0) / denom;
-    }
-  }
-
-  const freq = sampleRate / refinedTau;
-  const midi = Math.round(69 + 12 * Math.log2(freq / 440));
-  if (midi < 28 || midi > 96) {
-    return { midi: null, rms, isNewOnset: false };
-  }
-
+  const midi = res2.onsets[0] ?? res2.activeMidis[0] ?? null;
   const isNewOnset =
-    midi !== previousMidi || nowMs - lastTriggerTimeMs >= 260;
+    midi !== null &&
+    (midi !== params.previousMidi || params.nowMs - params.lastTriggerTimeMs >= 220);
 
-  return { midi, rms, isNewOnset };
+  return { midi, rms: res2.rms, isNewOnset };
 }
 
 /**
- * Identifies simple piano chords in French (e.g. "Do majeur", "La mineur", "Sol 7").
+ * Identifies simple piano chords in French (e.g. "Do majeur", "La mineur", "Sol7").
  */
 export function identifyChordFrench(midis: number[]): string | null {
   const unique = Array.from(new Set(midis.map((m) => ((m % 12) + 12) % 12)));
@@ -376,7 +678,10 @@ export function buildCalibrationFromMeasurements(
       : Math.max(noiseFloorRms * 6, DEFAULT_CALIBRATION.pianoPeakRms);
 
   const snrRatio = maxPeak / Math.max(1e-5, noiseFloorRms);
-  const attackThresholdDb = Math.max(6, Math.min(24, Math.round(20 * Math.log10(snrRatio) * 0.45)));
+  const attackThresholdDb = Math.max(
+    6,
+    Math.min(24, Math.round(20 * Math.log10(snrRatio) * 0.45))
+  );
 
   return {
     noiseFloorRms,

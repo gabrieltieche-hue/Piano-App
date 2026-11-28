@@ -17,12 +17,16 @@ export async function importPdfLocally(
   const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
   const pdf = await loadingTask.promise;
 
-  const maxPages = Math.min(pdf.numPages, 6);
+  const maxPages = Math.min(pdf.numPages, 8);
   const pages: OmrPageImage[] = [];
 
   for (let p = 1; p <= maxPages; p++) {
     const page = await pdf.getPage(p);
-    const viewport = page.getViewport({ scale: 1.6 });
+    const baseVp = page.getViewport({ scale: 1 });
+    // Target ~1850px page width for crisp staff lines & thin accidentals without blowing tablet RAM
+    const renderScale = Math.min(2.6, Math.max(1.85, 1850 / Math.max(1, baseVp.width)));
+    const viewport = page.getViewport({ scale: renderScale });
+
     const canvas = document.createElement('canvas');
     canvas.width = Math.round(viewport.width);
     canvas.height = Math.round(viewport.height);
@@ -54,7 +58,7 @@ export async function importImageLocally(
   splitPoint = 60
 ): Promise<OmrAnalysisResult> {
   const bitmap = await createImageBitmap(blobOrFile);
-  const maxDim = 1600;
+  const maxDim = 2000;
   const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
   const width = Math.max(64, Math.round(bitmap.width * scale));
   const height = Math.max(64, Math.round(bitmap.height * scale));

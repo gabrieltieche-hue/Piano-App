@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import type { Hand, VisualIntensity } from '../types/music';
 import type { KeyboardRange } from '../utils/solfege';
 
@@ -59,6 +59,21 @@ export const VirtualKeyboard: React.FC<VirtualKeyboardProps> = ({
     onPressKey(midi);
   };
 
+  const releaseAllPointers = () => {
+    if (activePointersRef.current.size === 0) return;
+    const midis = Array.from(activePointersRef.current.values());
+    activePointersRef.current.clear();
+    for (const m of midis) {
+      onReleaseKey(m);
+    }
+  };
+
+  useEffect(() => {
+    const onBlur = () => releaseAllPointers();
+    window.addEventListener('blur', onBlur);
+    return () => window.removeEventListener('blur', onBlur);
+  });
+
   const handleUp = (e: React.PointerEvent) => {
     e.stopPropagation();
     const midi = activePointersRef.current.get(e.pointerId);
@@ -115,6 +130,7 @@ export const VirtualKeyboard: React.FC<VirtualKeyboardProps> = ({
                 onPointerDown={(e) => handleDown(e, k.midi)}
                 onPointerUp={handleUp}
                 onPointerCancel={handleUp}
+                onLostPointerCapture={handleUp}
                 style={{
                   width: `${100 / totalWhite}%`,
                   background: isPressed
@@ -191,6 +207,7 @@ export const VirtualKeyboard: React.FC<VirtualKeyboardProps> = ({
               onPointerDown={(e) => handleDown(e, k.midi)}
               onPointerUp={handleUp}
               onPointerCancel={handleUp}
+              onLostPointerCapture={handleUp}
               style={{
                 left: `${leftPct}%`,
                 width: `${widthPct}%`,
