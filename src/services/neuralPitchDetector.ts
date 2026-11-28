@@ -51,11 +51,11 @@ export interface NeuralStartResult {
  */
 const START_MODEL: ModelId = 'fast';
 const UPGRADE_MODEL: ModelId = 'piano';
-const UPGRADE_CPU_LOAD_MAX = 0.1;
+const UPGRADE_CPU_LOAD_MAX = 0.2;
 const MIN_FRAMES_BEFORE_UPGRADE = 260; // ~3 s à 86 trames/s
 const MIN_CORES_FOR_UPGRADE = 8;
 const PROBE_FRAMES = 90; // ~1 s pour juger le modèle lourd
-const PROBE_CPU_LOAD_MAX = 0.42;
+const PROBE_CPU_LOAD_MAX = 0.45;
 const CPU_LOAD_CEILING = 0.62;
 const HIGH_LOAD_FRAMES_BEFORE_DOWNGRADE = 45;
 const MAX_REPORTED_LATENCY_MS = 150;
@@ -162,6 +162,11 @@ export class NeuralPitchDetector {
 
   public setSensitivity(sensitivity: number): void {
     this.tracker.setAcceptProb(sensitivityToAcceptProb(sensitivity));
+  }
+
+  /** Explicit gate, used to be stricter in Free mode than in score modes. */
+  public setAcceptProb(prob: number): void {
+    this.tracker.setAcceptProb(prob);
   }
 
   /**

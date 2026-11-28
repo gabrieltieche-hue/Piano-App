@@ -4,7 +4,10 @@
  *
  * The detector already applies its own on/off hysteresis per key. This layer
  * adds what a training app needs on top:
- *  - a sensitivity gate (probability below which a key is ignored),
+ *  - a sensitivity gate (probability below which a new key is ignored),
+ *  - a confirmation window: a key must stay on for two frames before it
+ *    sounds, which removes single-frame ghosts from pedal noise and attacks
+ *    without delaying the judged timestamp (it stays the first frame's),
  *  - a short release debounce so one uncertain frame cannot flicker a key,
  *  - re-attack detection when a key drops for a frame and comes back,
  *  - a hard safety release so a key can never stay stuck on screen.
@@ -39,13 +42,18 @@ export interface NoteEventTrackerOptions {
   releaseFrames?: number;
   reattackMinGapMs?: number;
   maxHoldMs?: number;
+  confirmFrames?: number;
 }
 
 export const DEFAULT_TRACKER_OPTIONS = {
   acceptProb: 0.6,
   releaseFrames: 2,
   reattackMinGapMs: 165,
-  maxHoldMs: 6000,
+  // Piano notes ring for seconds; a shorter cap cut real sustained chords.
+  maxHoldMs: 10000,
+  // ~12 ms per frame at 86 frames/s: two frames add one frame of *display*
+  // latency but keep the onset timestamp of the first frame.
+  confirmFrames: 2,
 };
 
 const MIN_MIDI = 21;
@@ -57,17 +65,21 @@ function clamp(value: number, min: number, max: number): number {
 
 /**
  * Maps the calibration slider (0.5 .. 2.0) onto the probability a key must
- * reach. 1.0 keeps the model's own calibrated operating point (0.60).
+ * reach. 1.0 sits at 0.75, the measured precision/recall knee of the detector:
+ * below it, octave ghosts and pedal noise get through; above it, soft notes
+ * start to be missed. The slider spans 0.60 (soft playing) to 0.85 (noisy room).
  */
 export function sensitivityToAcceptProb(sensitivity: number): number {
   const sens = clamp(sensitivity || 1, 0.4, 2.2);
-  return clamp(0.6 / Math.pow(sens, 0.55), 0.48, 0.78);
+  return clamp(0.75 / Math.pow(sens, 0.4), 0.6, 0.85);
 }
 
 interface ActiveKey {
   onsetMs: number;
   lastProb: number;
   missFrames: number;
+  pendingFrames: number;
+  confirmed: boolean;
 }
 
 export class NoteEventTracker {
@@ -76,6 +88,7 @@ export class NoteEventTracker {
   private readonly releaseFrames: number;
   private readonly reattackMinGapMs: number;
   private readonly maxHoldMs: number;
+  private readonly confirmFrames: number;
 
   constructor(options: NoteEventTrackerOptions = {}) {
     this.acceptProb = clamp(
@@ -95,6 +108,10 @@ export class NoteEventTracker {
       500,
       options.maxHoldMs ?? DEFAULT_TRACKER_OPTIONS.maxHoldMs
     );
+    this.confirmFrames = Math.max(
+      1,
+      Math.round(options.confirmFrames ?? DEFAULT_TRACKER_OPTIONS.confirmFrames)
+    );
   }
 
   public setAcceptProb(prob: number): void {
@@ -105,8 +122,13 @@ export class NoteEventTracker {
     return this.acceptProb;
   }
 
+  /** Only keys that survived confirmation; pending keys are not visible yet. */
   public getActiveMidis(): number[] {
-    return Array.from(this.active.keys()).sort((a, b) => a - b);
+    const midis: number[] = [];
+    for (const [midi, info] of this.active) {
+      if (info.confirmed) midis.push(midi);
+    }
+    return midis.sort((a, b) => a - b);
   }
 
   public update(frame: KeyFrame): NoteEventBatch {
@@ -131,6 +153,12 @@ export class NoteEventTracker {
       const prob = probs.get(midi);
 
       if (prob === undefined) {
+        // A key that never survived confirmation simply disappears: it never
+        // sounded, so it must not produce a release either.
+        if (!info.confirmed) {
+          this.active.delete(midi);
+          continue;
+        }
         info.missFrames += 1;
         const heldTooLong = frame.atMs - info.onsetMs >= this.maxHoldMs;
         if (info.missFrames >= this.releaseFrames || heldTooLong) {
@@ -141,6 +169,24 @@ export class NoteEventTracker {
       }
 
       const heldMs = frame.atMs - info.onsetMs;
+
+      if (!info.confirmed) {
+        info.pendingFrames += 1;
+        info.lastProb = Math.max(info.lastProb, prob);
+        if (info.pendingFrames >= this.confirmFrames) {
+          // Judge the gate on the best probability of the window: a soft
+          // attack that starts below 0.75 but reaches it one frame later is
+          // still a real note, and still gets its first-frame timestamp.
+          if (info.lastProb >= this.acceptProb) {
+            info.confirmed = true;
+            onsets.push({ midi, atMs: info.onsetMs, prob: info.lastProb });
+          } else {
+            this.active.delete(midi);
+          }
+        }
+        continue;
+      }
+
       if (heldMs >= this.maxHoldMs) {
         this.active.delete(midi);
         releases.push({ midi, atMs: frame.atMs, prob });
@@ -161,13 +207,30 @@ export class NoteEventTracker {
 
     for (const [midi, prob] of probs) {
       if (this.active.has(midi)) continue;
-      if (prob < this.acceptProb) continue;
+
+      if (this.confirmFrames <= 1) {
+        if (prob < this.acceptProb) continue;
+        this.active.set(midi, {
+          onsetMs: frame.atMs,
+          lastProb: prob,
+          missFrames: 0,
+          pendingFrames: 1,
+          confirmed: true,
+        });
+        onsets.push({ midi, atMs: frame.atMs, prob });
+        continue;
+      }
+
+      // Start tracking a candidate below the gate (attacks are rarely at
+      // their peak on the first frame); confirmation decides with the max.
+      if (prob < this.acceptProb * 0.75) continue;
       this.active.set(midi, {
         onsetMs: frame.atMs,
         lastProb: prob,
         missFrames: 0,
+        pendingFrames: 1,
+        confirmed: false,
       });
-      onsets.push({ midi, atMs: frame.atMs, prob });
     }
 
     onsets.sort((a, b) => a.midi - b.midi);

@@ -8,6 +8,7 @@ import {
   type CalibrationProfile,
   type FreePlayTrackerState,
 } from '../utils/acousticPitchEngine';
+import { sensitivityToAcceptProb } from '../utils/noteEventTracker';
 import { audioEngine } from './audioEngine';
 import { NeuralPitchDetector } from './neuralPitchDetector';
 
@@ -101,6 +102,7 @@ class MicAudioInputService {
   private readonly neural = new NeuralPitchDetector();
   private neuralActive = false;
   private detectionActive = true;
+  private lastNeuralGate = -1;
   private fallbackReason: string | null = null;
   private activeNeuralMidis = new Set<number>();
   private onsetLog: BufferedOnset[] = [];
@@ -125,6 +127,7 @@ class MicAudioInputService {
       ...this.calibration,
       sensitivity,
     };
+    this.lastNeuralGate = -1;
     this.neural.setSensitivity(sensitivity);
     saveCalibration(this.calibration);
     return this.calibration;
@@ -276,6 +279,7 @@ class MicAudioInputService {
       this.fallbackReason = null;
       this.neuralActive = false;
       this.detectionActive = true;
+      this.lastNeuralGate = -1;
 
       // The stream is already open, so the neural engine can reuse it instead
       // of prompting again. If anything about it fails, the DSP keeps working.
@@ -325,6 +329,7 @@ class MicAudioInputService {
     this.neural.stop();
     this.neuralActive = false;
     this.detectionActive = true;
+    this.lastNeuralGate = -1;
     this.activeNeuralMidis.clear();
     this.onsetLog = [];
     this.fallbackReason = null;
@@ -375,6 +380,7 @@ class MicAudioInputService {
     );
     this.calibration = profile;
     this.calibrated = true;
+    this.lastNeuralGate = -1;
     this.neural.setSensitivity(profile.sensitivity);
     saveCalibration(profile);
     return profile;
@@ -394,6 +400,7 @@ class MicAudioInputService {
     const peakRef = Math.max(0.05, this.calibration.pianoPeakRms);
 
     if (this.isNeuralReady()) {
+      this.applyNeuralGate(false);
       // 20 Hz level refresh: copying 8 KiB per animation frame just to move a
       // VU meter was pure main-thread waste.
       this.lastLiveLevel = Math.min(
@@ -482,6 +489,7 @@ class MicAudioInputService {
     const nowMs = performance.now();
 
     if (this.isNeuralReady()) {
+      this.applyNeuralGate(true);
       const peakRef = Math.max(0.05, this.calibration.pianoPeakRms);
       const rms = this.sampleLevelThrottled(nowMs);
       this.lastLiveLevel = Math.min(1, rms / peakRef);
@@ -577,6 +585,19 @@ class MicAudioInputService {
     // The spectral fallback analyses 8192 samples again.
     this.configureAnalyser(8192);
     return false;
+  }
+
+  /**
+   * Free play shows every note on screen, so a ghost is a visible mistake:
+   * the gate is 0.06 stricter there. Wait/Rhythm match against the score only,
+   * so they keep the more sensitive gate for soft attacks.
+   */
+  private applyNeuralGate(freePlay: boolean): void {
+    const base = sensitivityToAcceptProb(this.calibration.sensitivity);
+    const gate = freePlay ? Math.min(0.85, base + 0.06) : base;
+    if (gate === this.lastNeuralGate) return;
+    this.lastNeuralGate = gate;
+    this.neural.setAcceptProb(gate);
   }
 
   private configureAnalyser(fftSize: number): void {

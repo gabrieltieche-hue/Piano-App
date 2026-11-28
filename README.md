@@ -52,7 +52,8 @@ Le détecteur est le point faible historique d'un compagnon de piano : un pic FF
 
 - **Modèle** de `@markusstrasser/pitchplease` (MIT, 86 425 paramètres, 545 Ko, zéro dépendance) exécuté dans un `AudioWorklet` : CQT en streaming et tête convolutive produisant les 88 probabilités de touches toutes les 11,6 ms, avec hystérésis on/off par touche (0,70 / 0,42). `fast` tourne par défaut (1× le coût audio, F1 0,679, 50 ms) ; sur une machine à ≥ 8 cœurs dont le thread audio reste sous 10 %, le service passe une fois à `piano` (2,1×, F1 0,729, 40 ms), sonde le résultat pendant 1 s et revient à `fast` si la charge dépasse 42 %.
 - **Assets auto-hébergés** : `scripts/copy-pitchplease-assets.mjs` copie `engine/` (worklet + noyaux WASM SIMD/relaxed) et `models/` dans `public/pitchplease/`, puis `assetBaseUrl` les pointe explicitement — un bundle Vite casserait sinon les chemins relatifs du paquet. Le service worker les met en cache à la première utilisation, donc la détection fonctionne aussi hors-ligne.
-- **Événements propres** : `src/utils/noteEventTracker.ts` transforme les trames en attaques et relâchers, avec anti-scintillement (2 trames), détection de re-attaque sur une touche encore résonnante et libération de sécurité à 6 s. Aucune note ne reste bloquée à l'écran.
+- **Événements propres** : `src/utils/noteEventTracker.ts` transforme les trames en attaques et relâchers. Une touche doit tenir **2 trames** avant de sonner (les fantômes d'une trame disparaissent), avec l'horodatage conservé de la première trame ; anti-scintillement sur les relâchers, re-attaque sur une touche encore résonnante et libération de sécurité à 10 s.
+- **Seuil de confiance par mode** : 0,75 en Attente/Rythme (une attaque douce doit pouvoir valider), **0,81 en Libre** où une note fantôme serait visible. La calibration fait varier ce seuil de 0,60 (jeu très doux) à 0,85 (pièce bruyante). Sur un jeu d'accords de piano synthétisé avec le timbre de l'app, ce réglage fait passer la précision de 0,65 à **0,91–0,95** en Libre sans perdre une seule note attendue (rappel 1,0).
 - **Compensation de latence** : chaque événement est horodaté de `performance.now()` moins `emitTime - time` du détecteur, et cet horodatage remonte jusqu'au jugement rythmique : « parfait / en retard » porte sur le geste physique, pas sur les ~40 ms de retard du modèle.
 - **Ciblage partition** : en modes Attente et Rythme, les attaques des 120 dernières millisecondes sont confrontées aux seules notes attendues, avec cooldown de 140 ms par touche. En Libre et Écoute, toute la polyphonie est transmise au clavier et au ruban visuel.
 - **Sobriété CPU** : `stats.cpuLoad` est surveillé dans le thread audio. Le noyau JavaScript (sans SIMD) reste toujours sur `fast`, une charge `piano` > 0,62 pendant ~0,5 s redescend sur `fast`, et le niveau du VU-mètre n'est échantillonné qu'à 20 Hz sur une fenêtre de 2048 échantillons — au lieu de copier 8192 échantillons à chaque image d'animation.
@@ -141,7 +142,7 @@ src/
 
 ## Tests
 
-28 tests couvrent la notation, les signatures rythmiques, les jugements, les parseurs MIDI/MusicXML, l'OMR, le DSP polyphonique, les événements du détecteur neuronal et l'ordonnancement (dont un test de régression qui prouve qu'une image d'animation de 900 ms ne fait perdre aucune note).
+32 tests couvrent la notation, les signatures rythmiques, les jugements, les parseurs MIDI/MusicXML, l'OMR, le DSP polyphonique, les événements du détecteur neuronal (confirmation, seuil, re-attaques) et l'ordonnancement (dont un test de régression qui prouve qu'une image d'animation de 900 ms ne fait perdre aucune note).
 
 ---
 
