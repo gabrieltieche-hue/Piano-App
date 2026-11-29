@@ -1,34 +1,39 @@
 import React from 'react';
 import {
   BarChart3,
+  Cable,
   ChevronDown,
   ChevronUp,
   FileMusic,
+  ListMusic,
   Lock,
   Mic,
   Piano,
   SlidersHorizontal,
   Wand2,
 } from 'lucide-react';
-import type { HandSelection, Piece, PracticeMode } from '../types/music';
+import type { HandSelection, InputMode, Piece, PracticeMode } from '../types/music';
 import type { MicInputStatus } from '../services/micAudioInputService';
 import type { MidiDeviceStatus } from '../services/webMidiService';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface TopToolbarProps {
   piece: Piece;
+  inputMode: InputMode;
   midiStatus: MidiDeviceStatus;
   micStatus: MicInputStatus;
   practiceMode: PracticeMode;
   handMode: HandSelection;
   showSheetMusic: boolean;
+  showMeasureRail: boolean;
   collapsed: boolean;
   onToggleCollapse: () => void;
   onChangeMode: (mode: PracticeMode) => void;
   onChangeHand: (hand: HandSelection) => void;
   onToggleSheetMusic: () => void;
+  onToggleMeasureRail: () => void;
   onOpenLibrary: () => void;
-  onOpenMicCalibration: () => void;
+  onOpenInputModal: () => void;
   onOpenEditor: () => void;
   onOpenSettings: () => void;
   onOpenScore: () => void;
@@ -37,18 +42,21 @@ interface TopToolbarProps {
 
 export const TopToolbar: React.FC<TopToolbarProps> = ({
   piece,
+  inputMode,
   midiStatus,
   micStatus,
   practiceMode,
   handMode,
   showSheetMusic,
+  showMeasureRail,
   collapsed,
   onToggleCollapse,
   onChangeMode,
   onChangeHand,
   onToggleSheetMusic,
+  onToggleMeasureRail,
   onOpenLibrary,
-  onOpenMicCalibration,
+  onOpenInputModal,
   onOpenEditor,
   onOpenSettings,
   onOpenScore,
@@ -56,11 +64,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 }) => {
   if (collapsed) {
     return (
-      <div className="fixed top-3 right-4 z-30 flex items-center gap-2">
+      <div className="fixed top-2.5 right-3 z-30 flex items-center gap-2">
         <button
           type="button"
           onClick={onLockScreen}
-          className="h-10 px-3.5 rounded-full glass-pill text-slate-200 hover:text-white flex items-center gap-1.5 text-xs font-medium shadow-xl"
+          className="h-9 px-3 rounded-full glass-pill text-slate-200 hover:text-white flex items-center gap-1.5 text-xs font-medium shadow-xl whitespace-nowrap"
           aria-label="Verrouiller l'écran"
         >
           <Lock className="w-3.5 h-3.5" />
@@ -69,7 +77,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         <button
           type="button"
           onClick={onToggleCollapse}
-          className="h-10 px-3.5 rounded-full glass-pill text-slate-200 hover:text-white flex items-center gap-1.5 text-xs font-medium shadow-xl"
+          className="h-9 px-3 rounded-full glass-pill text-slate-200 hover:text-white flex items-center gap-1.5 text-xs font-medium shadow-xl whitespace-nowrap"
           aria-label="Afficher la barre d'outils"
         >
           <ChevronDown className="w-4 h-4" />
@@ -79,78 +87,88 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
     );
   }
 
+  const showMicBadge = inputMode === 'mic' && !midiStatus.connected;
+
   return (
-    <header className="w-full px-3 py-1.5 glass-bar flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 shrink-0">
-      {/* Left: Wordmark + Piece selector + Cable-free Mic / MIDI sensor */}
-      <div className="order-1 flex items-center gap-2 min-w-0 shrink-0">
-        <div className="hidden 2xl:flex items-center gap-1.5 pr-1 select-none shrink-0">
+    <header className="w-full h-11 px-2.5 sm:px-3 glass-bar flex items-center justify-between gap-2 shrink-0 overflow-x-auto no-scrollbar">
+      {/* Zone 1: Brand + Piece + Input source (MIDI Cable by default) */}
+      <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink-0">
+        <div className="hidden xl:flex items-center gap-1.5 pr-0.5 select-none shrink-0">
           <span className="text-[15px] wordmark">midee</span>
           <span className="w-1.5 h-1.5 rounded-full bg-sky-300 wordmark-dot" />
         </div>
 
-        <div className="hidden 2xl:block h-5 w-px bg-white/10 shrink-0" />
+        <div className="hidden xl:block h-4 w-px bg-white/10 shrink-0" />
+
         <button
           type="button"
           onClick={onOpenLibrary}
-          className="group flex items-center gap-1.5 py-1 px-1.5 rounded-xl hover:bg-white/[0.06] transition-colors text-left max-w-[150px] xl:max-w-[210px] 2xl:max-w-[260px]"
-          title="Ouvrir la bibliothèque et importer un morceau"
+          className="group flex items-center gap-1 py-1 px-1.5 rounded-lg hover:bg-white/[0.06] transition-colors text-left max-w-[130px] sm:max-w-[175px] xl:max-w-[220px] shrink-0"
+          title={`${piece.title} — ${piece.composer} (ouvrir la bibliothèque)`}
         >
-          <div className="min-w-0">
-            <div className="text-[13px] font-semibold text-white truncate flex items-center gap-1">
-              <span className="truncate">{piece.title}</span>
-              <ChevronDown className="w-3.5 h-3.5 text-slate-400 group-hover:text-sky-300 shrink-0" />
-            </div>
-            <div className="text-[11px] text-slate-400 truncate">
-              {piece.composer}
-            </div>
-          </div>
+          <span className="text-xs sm:text-[13px] font-semibold text-white truncate">
+            {piece.title}
+          </span>
+          <ChevronDown className="w-3.5 h-3.5 text-slate-400 group-hover:text-sky-300 shrink-0" />
         </button>
 
-        <div className="h-5 w-px bg-white/10 shrink-0" />
+        <div className="h-4 w-px bg-white/10 shrink-0" />
 
         {midiStatus.connected ? (
-          <div
-            className="flex items-center gap-1.5 text-xs font-medium px-2.5 py-1.5 rounded-full bg-emerald-500/15 text-emerald-300 whitespace-nowrap shrink-0"
-            title={`Périphérique MIDI : ${midiStatus.deviceNames.join(', ')}`}
-          >
-            <Piano className="w-3.5 h-3.5" />
-            <span>{midiStatus.isYamaha ? 'Yamaha USB ✓' : `${midiStatus.deviceNames[0]} ✓`}</span>
-          </div>
-        ) : (
           <button
             type="button"
-            onClick={onOpenMicCalibration}
-            className={`flex items-center gap-1.5 text-xs font-medium px-2.5 py-1.5 min-h-[34px] rounded-full transition-colors whitespace-nowrap shrink-0 ${
+            onClick={onOpenInputModal}
+            className="flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 min-h-[32px] rounded-full bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 transition-colors whitespace-nowrap shrink-0"
+            title={`Câble MIDI connecté : ${midiStatus.deviceNames.join(', ')}`}
+          >
+            <Piano className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              {midiStatus.isYamaha ? 'Yamaha USB ✓' : `${midiStatus.deviceNames[0]} ✓`}
+            </span>
+          </button>
+        ) : showMicBadge ? (
+          <button
+            type="button"
+            onClick={onOpenInputModal}
+            className={`flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 min-h-[32px] rounded-full transition-colors whitespace-nowrap shrink-0 ${
               micStatus.active
                 ? 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
-                : 'bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                : 'bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
             }`}
-            title="Configurer l'écoute acoustique sans câble via le micro de votre tablette"
+            title="Mode microphone audio (cliquez pour régler ou repasser en Câble MIDI)"
           >
             <Mic className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden xl:inline">
-              {micStatus.active
-                ? micStatus.calibrated
-                  ? 'Micro actif · Calibré'
-                  : 'Micro actif'
-                : 'Micro sans câble'}
+            <span className="hidden md:inline">
+              {micStatus.active ? 'Micro actif' : 'Mode Micro'}
             </span>
             {micStatus.active && (
-              <span className="w-7 h-1.5 rounded-full bg-black/40 overflow-hidden">
+              <span className="w-6 h-1.5 rounded-full bg-black/40 overflow-hidden">
                 <span
                   className="block h-full bg-emerald-400 transition-all duration-75"
-                  style={{ width: `${Math.min(100, Math.round(micStatus.liveLevel * 100))}%` }}
+                  style={{
+                    width: `${Math.min(100, Math.round(micStatus.liveLevel * 100))}%`,
+                  }}
                 />
               </span>
             )}
           </button>
+        ) : (
+          <button
+            type="button"
+            onClick={onOpenInputModal}
+            className="flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 min-h-[32px] rounded-full bg-sky-500/15 text-sky-200 hover:bg-sky-500/25 transition-colors whitespace-nowrap shrink-0"
+            title="Entrée par défaut : Câble MIDI (USB-B vers USB-C / OTG). Cliquez pour vérifier ou passer en mode Micro."
+          >
+            <Cable className="w-3.5 h-3.5 shrink-0 text-sky-300" />
+            <span className="hidden sm:inline">Câble MIDI</span>
+          </button>
         )}
       </div>
 
-      {/* Center: Mode & Hands sleek segmented tracks */}
-      <div className="order-3 w-full max-w-full justify-center flex flex-wrap items-center gap-1 sm:gap-1.5 xl:gap-2 shrink-0 lg:order-2 lg:w-auto lg:justify-start">
+      {/* Zone 2: Mode & Hands segmented controls (always single-row) */}
+      <div className="flex items-center gap-1.5 shrink-0">
         <div
-          className="flex items-center p-0.5 rounded-full bg-black/30 border border-white/[0.06] backdrop-blur-md"
+          className="flex items-center p-0.5 rounded-full bg-black/35 border border-white/[0.06]"
           role="group"
           aria-label="Mode de pratique"
         >
@@ -166,11 +184,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               key={m.id}
               type="button"
               onClick={() => onChangeMode(m.id)}
-              className={`px-1.5 sm:px-2 xl:px-2.5 py-1.5 min-h-[32px] rounded-full text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
+              className={`px-2 xl:px-2.5 py-1 min-h-[28px] rounded-full text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
                 practiceMode === m.id
                   ? m.id === 'free'
-                    ? 'bg-gradient-to-b from-emerald-300 to-emerald-400 text-slate-950 shadow-[0_0_18px_-2px_rgba(52,211,153,0.6)]'
-                    : 'bg-gradient-to-b from-sky-300 to-sky-400 text-slate-950 shadow-[0_0_18px_-2px_rgba(56,189,248,0.65)]'
+                    ? 'bg-emerald-400 text-slate-950'
+                    : 'bg-sky-400 text-slate-950'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
@@ -180,22 +198,22 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         </div>
 
         <div
-          className="flex items-center p-0.5 rounded-full bg-black/30 border border-white/[0.06] backdrop-blur-md"
+          className="flex items-center p-0.5 rounded-full bg-black/35 border border-white/[0.06]"
           role="group"
           aria-label="Sélection des mains"
         >
           {(
             [
-              { id: 'left', label: 'MG', activeClass: 'bg-amber-400 text-slate-950 shadow-sm' },
-              { id: 'both', label: '2 Mains', activeClass: 'bg-white text-slate-950 shadow-sm' },
-              { id: 'right', label: 'MD', activeClass: 'bg-sky-400 text-slate-950 shadow-sm' },
+              { id: 'left', label: 'MG', activeClass: 'bg-amber-400 text-slate-950' },
+              { id: 'both', label: '2M', activeClass: 'bg-white text-slate-950' },
+              { id: 'right', label: 'MD', activeClass: 'bg-sky-400 text-slate-950' },
             ] as const
           ).map((h) => (
             <button
               key={h.id}
               type="button"
               onClick={() => onChangeHand(h.id)}
-              className={`px-1.5 sm:px-2 xl:px-2.5 py-1.5 min-h-[32px] rounded-full text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
+              className={`px-2 py-1 min-h-[28px] rounded-full text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
                 handMode === h.id
                   ? h.activeClass
                   : 'text-slate-400 hover:text-white'
@@ -207,16 +225,34 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         </div>
       </div>
 
-      {/* Right: Clean icon-first workspace actions */}
-      <div className="order-2 flex items-center gap-0.5 shrink-0 lg:order-3">
+      {/* Zone 3: Compact Workspace Actions */}
+      <div className="flex items-center gap-0.5 shrink-0">
         <PWAInstallButton />
+
+        {practiceMode !== 'free' && (
+          <button
+            type="button"
+            onClick={onToggleMeasureRail}
+            aria-pressed={showMeasureRail}
+            aria-label="Mesures et boucle"
+            className={`flex items-center gap-1 px-2 py-1 min-h-[32px] rounded-full text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              showMeasureRail
+                ? 'bg-sky-500/20 text-sky-300'
+                : 'text-slate-300 hover:bg-white/[0.07] hover:text-white'
+            }`}
+            title="Afficher ou masquer la barre des mesures et boucles A-B"
+          >
+            <ListMusic className="w-4 h-4" />
+            <span className="hidden 2xl:inline">Mesures</span>
+          </button>
+        )}
 
         <button
           type="button"
           onClick={onToggleSheetMusic}
           aria-pressed={showSheetMusic}
           aria-label="Partition"
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] rounded-full text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+          className={`flex items-center gap-1 px-2 py-1 min-h-[32px] rounded-full text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
             showSheetMusic
               ? 'bg-sky-500/20 text-sky-300'
               : 'text-slate-300 hover:bg-white/[0.07] hover:text-white'
@@ -224,29 +260,29 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           title="Afficher la partition synchronisée (Sol / Fa)"
         >
           <FileMusic className="w-4 h-4" />
-          <span className="hidden xl:inline">Partition</span>
+          <span className="hidden 2xl:inline">Partition</span>
         </button>
 
         <button
           type="button"
           onClick={onOpenEditor}
           aria-label="Retoucher"
-          className="flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] rounded-full text-xs font-medium text-slate-300 hover:bg-white/[0.07] hover:text-white transition-colors whitespace-nowrap shrink-0"
+          className="flex items-center gap-1 px-2 py-1 min-h-[32px] rounded-full text-xs font-medium text-slate-300 hover:bg-white/[0.07] hover:text-white transition-colors whitespace-nowrap shrink-0"
           title="Retoucher les notes"
         >
           <Wand2 className="w-4 h-4 text-amber-300" />
-          <span className="hidden xl:inline">Retoucher</span>
+          <span className="hidden 2xl:inline">Retoucher</span>
         </button>
 
         <button
           type="button"
           onClick={onOpenScore}
           aria-label="Progrès"
-          className="flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] rounded-full text-xs font-medium text-slate-300 hover:bg-white/[0.07] hover:text-white transition-colors whitespace-nowrap shrink-0"
+          className="flex items-center gap-1 px-2 py-1 min-h-[32px] rounded-full text-xs font-medium text-slate-300 hover:bg-white/[0.07] hover:text-white transition-colors whitespace-nowrap shrink-0"
           title="Score, radar et progrès"
         >
           <BarChart3 className="w-4 h-4 text-emerald-400" />
-          <span className="hidden xl:inline">Progrès</span>
+          <span className="hidden 2xl:inline">Progrès</span>
         </button>
 
         <button
@@ -274,7 +310,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           onClick={onToggleCollapse}
           className="flex items-center justify-center w-8 h-8 rounded-full text-slate-400 hover:bg-white/[0.07] hover:text-white transition-colors shrink-0"
           aria-label="Escamoter la barre d'outils"
-          title="Escamoter la barre"
+          title="Mode plein écran pupitre"
         >
           <ChevronUp className="w-4 h-4" />
         </button>

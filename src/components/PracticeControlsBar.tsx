@@ -4,6 +4,7 @@ import {
   Eraser,
   Pause,
   Play,
+  Repeat,
   RotateCcw,
   Save,
   Sparkles,
@@ -18,6 +19,11 @@ interface PracticeControlsBarProps {
   isLoopPausing: boolean;
   tempoPercent: number;
   baseBpm: number;
+  currentMeasure: number;
+  totalMeasures: number;
+  loopEnabled: boolean;
+  loopStartMeasure: number;
+  loopEndMeasure: number;
   autoProgressEnabled: boolean;
   metronomeEnabled: boolean;
   micActive: boolean;
@@ -26,6 +32,8 @@ interface PracticeControlsBarProps {
   onTogglePlay: () => void;
   onRestart: () => void;
   onChangeTempo: (pct: number) => void;
+  onToggleLoop: () => void;
+  onToggleMeasureRail: () => void;
   onToggleAutoProgress: () => void;
   onToggleMetronome: () => void;
   onCycleVisualIntensity: () => void;
@@ -46,6 +54,11 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
   isLoopPausing,
   tempoPercent,
   baseBpm,
+  currentMeasure,
+  totalMeasures,
+  loopEnabled,
+  loopStartMeasure,
+  loopEndMeasure,
   autoProgressEnabled,
   metronomeEnabled,
   micActive,
@@ -54,6 +67,8 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
   onTogglePlay,
   onRestart,
   onChangeTempo,
+  onToggleLoop,
+  onToggleMeasureRail,
   onToggleAutoProgress,
   onToggleMetronome,
   onCycleVisualIntensity,
@@ -64,13 +79,12 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
   const isFree = practiceMode === 'free';
 
   return (
-    <div className="w-full px-4 py-1.5 bg-[#070B16]/80 border-t border-white/[0.08] backdrop-blur-xl shadow-[0_-16px_36px_-28px_rgba(0,0,0,0.95)] flex flex-wrap items-center justify-between gap-x-4 gap-y-1 shrink-0">
+    <div className="w-full h-[42px] px-3 bg-[#070B16]/85 border-t border-white/[0.08] backdrop-blur-xl flex items-center justify-between gap-3 shrink-0 overflow-x-auto no-scrollbar">
       {/* Left: Transport OR Free-Play status */}
-      <div className="flex items-center gap-2.5 shrink-0">
+      <div className="flex items-center gap-2 shrink-0">
         {isFree ? (
           <>
             <span className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-300 whitespace-nowrap">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
               Jeu libre actif — jouez n’importe quelle note
             </span>
 
@@ -79,7 +93,7 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
                 <button
                   type="button"
                   onClick={onClearFreeNotes}
-                  className="h-8 px-3 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 hover:text-white text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                  className="h-7 px-2.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 hover:text-white text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap"
                 >
                   <Eraser className="w-3.5 h-3.5" />
                   Effacer
@@ -87,7 +101,7 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
                 <button
                   type="button"
                   onClick={onSaveFreeRecording}
-                  className="h-8 px-3.5 rounded-full bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                  className="h-7 px-3 rounded-full bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
                 >
                   <Save className="w-3.5 h-3.5" />
                   Enregistrer en morceau
@@ -100,17 +114,17 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
             <button
               type="button"
               onClick={onRestart}
-              className="h-9 w-9 rounded-full text-slate-400 hover:text-white hover:bg-white/[0.08] flex items-center justify-center transition-colors shrink-0"
+              className="h-8 w-8 rounded-full text-slate-400 hover:text-white hover:bg-white/[0.08] flex items-center justify-center transition-colors shrink-0"
               aria-label="Recommencer au début"
               title="Recommencer"
             >
-              <RotateCcw className="w-4 h-4" />
+              <RotateCcw className="w-3.5 h-3.5" />
             </button>
 
             <button
               type="button"
               onClick={onTogglePlay}
-              className="h-9 px-5 rounded-full bg-sky-400 hover:bg-sky-300 text-slate-950 font-semibold text-xs flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0 shadow-[0_0_18px_rgba(56,189,248,0.28)]"
+              className="h-8 px-4 rounded-full bg-sky-400 hover:bg-sky-300 text-slate-950 font-semibold text-xs flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0"
               aria-label={isPlaying || isLoopPausing ? 'Mettre en pause' : 'Lancer la lecture'}
             >
               {isPlaying || isLoopPausing ? (
@@ -118,18 +132,25 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
               ) : (
                 <Play className="w-3.5 h-3.5 fill-current" />
               )}
-              <span>
-                {isPlaying || isLoopPausing ? 'Pause' : 'Jouer'}
-              </span>
+              <span>{isPlaying || isLoopPausing ? 'Pause' : 'Jouer'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleMeasureRail}
+              className="px-2 py-1 rounded-full font-mono-tabular text-[11px] font-semibold text-slate-300 hover:text-white hover:bg-white/[0.06] transition-colors whitespace-nowrap shrink-0"
+              title="Ouvrir le sélecteur de mesures"
+            >
+              M{currentMeasure}/{totalMeasures}
             </button>
 
             {isLoopPausing && (
-              <span className="font-mono-tabular text-xs font-semibold text-amber-300 pl-1 whitespace-nowrap">
+              <span className="font-mono-tabular text-[11px] font-semibold text-amber-300 whitespace-nowrap">
                 Pause boucle…
               </span>
             )}
             {!isLoopPausing && isPausedByWait && (
-              <span className="text-xs font-medium text-sky-300 whitespace-nowrap pl-1">
+              <span className="text-[11px] font-medium text-sky-300 whitespace-nowrap hidden md:inline">
                 Attente de votre note…
               </span>
             )}
@@ -137,16 +158,16 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
         )}
       </div>
 
-      {/* Center: Clean Tempo & BPM */}
+      {/* Center: Compact Tempo & BPM */}
       {!isFree && (
-        <div className="flex items-center gap-3 shrink-0">
-          <div className="hidden xl:flex items-center gap-0.5 bg-white/[0.04] rounded-full p-0.5">
-            {[25, 50, 75, 100].map((pct) => (
+        <div className="flex items-center gap-2.5 shrink-0">
+          <div className="hidden lg:flex items-center gap-0.5 bg-white/[0.04] rounded-full p-0.5">
+            {[50, 75, 100].map((pct) => (
               <button
                 key={pct}
                 type="button"
                 onClick={() => onChangeTempo(pct)}
-                className={`px-2.5 py-1 rounded-full font-mono-tabular text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                className={`px-2 py-0.5 rounded-full font-mono-tabular text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 ${
                   tempoPercent === pct
                     ? 'bg-white/15 text-white'
                     : 'text-slate-400 hover:text-white'
@@ -166,34 +187,53 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
               step={5}
               value={tempoPercent}
               onChange={(e) => onChangeTempo(Number(e.target.value))}
-              className="w-20 sm:w-28 xl:w-32 accent-sky-400 cursor-pointer"
+              className="w-20 sm:w-28 accent-sky-400 cursor-pointer"
             />
           </label>
 
-          <div className="font-mono-tabular text-xs text-slate-300 whitespace-nowrap shrink-0">
+          <div className="font-mono-tabular text-[11px] text-slate-300 whitespace-nowrap shrink-0">
             <span className="font-semibold text-white">{tempoPercent}%</span>
-            <span className="text-slate-600 mx-1.5">·</span>
+            <span className="text-slate-600 mx-1">·</span>
             <span className="text-slate-400">{effectiveBpm} BPM</span>
           </div>
         </div>
       )}
 
-      {/* Right: Studio Toggles */}
+      {/* Right: Loop + Studio Toggles */}
       <div className="flex items-center gap-1 shrink-0">
+        {!isFree && (
+          <button
+            type="button"
+            onClick={onToggleLoop}
+            aria-pressed={loopEnabled}
+            className={`flex items-center gap-1 px-2.5 py-1 min-h-[30px] rounded-full text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              loopEnabled
+                ? 'bg-sky-400/20 text-sky-300'
+                : 'text-slate-400 hover:text-white hover:bg-white/[0.06]'
+            }`}
+            title="Activer ou couper la boucle A-B"
+          >
+            <Repeat className="w-3.5 h-3.5" />
+            <span className="font-mono-tabular hidden sm:inline">
+              M{loopStartMeasure}→{loopEndMeasure}
+            </span>
+          </button>
+        )}
+
         {!isFree && (
           <button
             type="button"
             onClick={onToggleAutoProgress}
             aria-pressed={autoProgressEnabled}
-            className={`flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-full text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            className={`flex items-center gap-1 px-2.5 py-1 min-h-[30px] rounded-full text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
               autoProgressEnabled
                 ? 'bg-emerald-500/20 text-emerald-300'
                 : 'text-slate-400 hover:text-white hover:bg-white/[0.06]'
             }`}
-            title="Augmente automatiquement de +5 % après chaque boucle réussie"
+            title="Progression auto (+5% après chaque boucle réussie)"
           >
             <TrendingUp className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">Progression auto</span>
+            <span className="hidden xl:inline">Prog. auto</span>
           </button>
         )}
 
@@ -202,20 +242,20 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
             type="button"
             onClick={onToggleMetronome}
             aria-pressed={metronomeEnabled}
-            className={`flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-full text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            className={`flex items-center gap-1 px-2.5 py-1 min-h-[30px] rounded-full text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
               metronomeEnabled
                 ? 'bg-amber-500/20 text-amber-300'
                 : 'text-slate-400 hover:text-white hover:bg-white/[0.06]'
             }`}
             title={
               micActive
-                ? 'Métronome visuel (silencieux tant que le micro sans câble écoute)'
+                ? 'Métronome visuel (silencieux tant que le micro écoute)'
                 : 'Activer ou couper le métronome'
             }
           >
             <Drum className="w-3.5 h-3.5" />
             <span className="hidden xl:inline">
-              {micActive ? 'Métronome visuel' : 'Métronome'}
+              {micActive ? 'Visuel' : 'Métronome'}
             </span>
           </button>
         )}
@@ -223,7 +263,7 @@ export const PracticeControlsBar: React.FC<PracticeControlsBarProps> = ({
         <button
           type="button"
           onClick={onCycleVisualIntensity}
-          className="flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-full text-xs font-medium text-slate-400 hover:text-white hover:bg-white/[0.06] transition-colors whitespace-nowrap shrink-0"
+          className="flex items-center gap-1 px-2.5 py-1 min-h-[30px] rounded-full text-[11px] font-medium text-slate-400 hover:text-white hover:bg-white/[0.06] transition-colors whitespace-nowrap shrink-0"
           title="Régler l'intensité des particules et halos"
         >
           <Sparkles className="w-3.5 h-3.5 text-sky-300" />

@@ -5,7 +5,6 @@ import {
   DEFAULT_CALIBRATION,
   detectExpectedNotesFromAudio,
   detectPolyphonicFreeNotesFromAudio,
-  hasPhysicalEvidenceForNote,
   type CalibrationProfile,
   type FreePlayTrackerState,
 } from '../utils/acousticPitchEngine';
@@ -33,13 +32,13 @@ export interface MicEngineInfo {
 const CALIBRATION_STORAGE_KEY = 'midee-mic-calibration-v1';
 
 /**
- * A note must have been detected this recently to validate a score note. Kept
- * short (a few animation frames) so a buffered onset can never distort the
- * rhythm judgment, which uses the onset timestamp below.
+ * A note must have been detected this recently to validate a score note.
+ * Accounts for PitchPlease onset back-dating (-40 to -100 ms), audio-thread
+ * buffering, and RAF scheduling (~90-140 ms total) with safe margin.
  */
-const TARGET_ONSET_WINDOW_MS = 120;
-const TARGET_COOLDOWN_MS = 140;
-const ONSET_LOG_TTL_MS = 800;
+export const TARGET_ONSET_WINDOW_MS = 350;
+const TARGET_COOLDOWN_MS = 105;
+const ONSET_LOG_TTL_MS = 900;
 
 const MODEL_LABELS: Record<string, string> = {
   fast: 'Rapide',
@@ -284,13 +283,13 @@ class MicAudioInputService {
       this.lastNeuralGate = -1;
 
       // The stream is already open, so the neural engine can reuse it instead
-      // of prompting again. If anything about it fails, the DSP keeps working.
-      this.neural.setEvidenceProvider((midi) => this.acceptNeuralNote(midi));
+      // of prompting again. Let PitchPlease decide without custom spectral vetos
+      // so rich chords, soft melody voices, and high notes are never censored.
+      this.neural.setEvidenceProvider(null);
       const neuralResult = await this.neural.start(
         stream,
         this.calibration.sensitivity
       );
-      if (!neuralResult.ok) this.neural.setEvidenceProvider(null);
       this.neuralActive = neuralResult.ok;
       this.fallbackReason = neuralResult.ok ? null : neuralResult.error;
       this.lastLevelAtMs = 0;
@@ -501,13 +500,12 @@ class MicAudioInputService {
       const rms = this.sampleLevelThrottled(nowMs);
       this.lastLiveLevel = Math.min(1, rms / peakRef);
 
-      // The model's per-key hysteresis can keep a key on from room noise or
-      // from a harmonic after the note is gone, which left keys lit for up to
-      // maxHoldMs. If the room is actually silent, nothing may stay sounding.
+      // Only flush held keys after sustained room silence (480 ms) so
+      // soft decaying notes and expressive pauses are never chopped early.
       const releaseFloor = this.neuralSilenceFloor();
       if (rms < releaseFloor) {
         if (!this.silenceSinceMs) this.silenceSinceMs = nowMs;
-        if (nowMs - this.silenceSinceMs > 120) {
+        if (nowMs - this.silenceSinceMs > 480) {
           const releases = this.neural.reset();
           this.activeNeuralMidis.clear();
           this.onsetLog = [];
@@ -616,45 +614,18 @@ class MicAudioInputService {
   }
 
   /**
-   * Free play shows every note on screen, so a ghost is a visible mistake:
-   * the gate is 0.06 stricter there. Wait/Rhythm match against the score only,
-   * so they keep the more sensitive gate for soft attacks.
-   */
-  /**
-   * Physical veto applied to every new key the network proposes.
-   *
-   * The model recognises piano *timbre*; it can therefore name a note from a
-   * breath of air, and it can hear the strong second partial of a note as the
-   * note an octave below. Both are refused here, with the raw microphone
-   * signal: a real strike has energy above the measured room noise, and a real
-   * note has a fundamental at its own pitch. Held keys are never re-checked,
-   * so a decaying note is not cut off.
-   */
-  private acceptNeuralNote(midi: number): boolean {
-    if (!this.analyser || !this.timeDomainBuffer) return true;
-    this.analyser.getFloatTimeDomainData(this.timeDomainBuffer);
-    return hasPhysicalEvidenceForNote(
-      this.timeDomainBuffer,
-      this.sampleRate,
-      midi,
-      this.neuralSilenceFloor()
-    );
-  }
-
-  /**
-   * Level below which the room counts as silent. It follows the measured room
-   * noise (+10 dB), but is also capped relative to the piano's own peak so a
-   * badly calibrated or noisy room does not make soft playing inaudible.
+   * Level below which the room counts as silent. Kept gentle so decaying
+   * chords and soft notes are not cut off mid-phrase.
    */
   private neuralSilenceFloor(): number {
-    const fromNoise = this.calibration.noiseFloorRms * 3;
-    const fromPeak = Math.max(0.05, this.calibration.pianoPeakRms) * 0.05;
-    return Math.max(0.0015, Math.min(fromNoise, fromPeak));
+    const fromNoise = this.calibration.noiseFloorRms * 2.2;
+    const fromPeak = Math.max(0.05, this.calibration.pianoPeakRms) * 0.03;
+    return Math.max(0.0008, Math.min(fromNoise, fromPeak));
   }
 
   private applyNeuralGate(freePlay: boolean): void {
     const base = sensitivityToAcceptProb(this.calibration.sensitivity);
-    const gate = freePlay ? Math.min(0.85, base + 0.06) : base;
+    const gate = freePlay ? Math.min(0.72, base + 0.04) : base;
     if (gate === this.lastNeuralGate) return;
     this.lastNeuralGate = gate;
     this.neural.setAcceptProb(gate);

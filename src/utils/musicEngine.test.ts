@@ -31,6 +31,8 @@ import {
   identifyChordFrench,
   midiToFrequency,
 } from './acousticPitchEngine';
+import { DEFAULT_PRACTICE_SETTINGS } from '../types/music';
+import { TARGET_ONSET_WINDOW_MS } from '../services/micAudioInputService';
 
 test('solfege notation is strictly Do Ré Mi in French', () => {
   assert.equal(midiToSolfege(60), 'Do4');
@@ -739,4 +741,9 @@ test('physical evidence refuses octave ghosts and inaudible noise but keeps real
   ]);
   assert.equal(hasPhysicalEvidenceForNote(realDo7, sampleRate, 96, 0.008), true);
   assert.equal(hasPhysicalEvidenceForNote(realDo7, sampleRate, 97, 0.008), false);
+});
+
+test('MIDI cable is the default input mode and mic onset window accommodates PitchPlease latency', () => {
+  assert.equal(DEFAULT_PRACTICE_SETTINGS.inputMode, 'midi');
+  assert.ok(TARGET_ONSET_WINDOW_MS >= 350);
 });

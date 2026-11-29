@@ -52,19 +52,19 @@ export interface NoteEventTrackerOptions {
 }
 
 export const DEFAULT_TRACKER_OPTIONS = {
-  acceptProb: 0.6,
+  acceptProb: 0.58,
   // 3 frames (~36 ms): a single uncertain frame from a decaying note must not
   // release it, otherwise the return of the key shows up as a second note.
   releaseFrames: 3,
   // Piano notes ring for seconds; a shorter cap cut real sustained chords.
   maxHoldMs: 10000,
-  // ~12 ms per frame at 86 frames/s: two frames add one frame of *display*
-  // latency but keep the onset timestamp of the first frame.
-  confirmFrames: 2,
+  // PitchPlease already applies stabilityFrames: 2 in the worklet; confirming on
+  // 1 tracker frame avoids double-filtering fast notes and saves latency.
+  confirmFrames: 1,
   // A transient at note-off (damper thump, knock, cable click) can make the
-  // model re-hear the notes that just stopped. 100 ms is far shorter than any
-  // deliberate repeat, but longer than that ringing artefact.
-  releaseCooldownMs: 100,
+  // model re-hear the notes that just stopped. 85 ms blocks ringing artefacts
+  // without swallowing rapid repeated notes.
+  releaseCooldownMs: 85,
 };
 
 const MIN_MIDI = 21;
@@ -76,13 +76,12 @@ function clamp(value: number, min: number, max: number): number {
 
 /**
  * Maps the calibration slider (0.5 .. 2.0) onto the probability a key must
- * reach. 1.0 sits at 0.75, the measured precision/recall knee of the detector:
- * below it, octave ghosts and pedal noise get through; above it, soft notes
- * start to be missed. The slider spans 0.60 (soft playing) to 0.85 (noisy room).
+ * reach. 1.0 sits at 0.58 so soft notes and rich chords pass reliably without
+ * PitchPlease double-filtering; the slider spans 0.46 (soft playing) to 0.72 (noisy room).
  */
 export function sensitivityToAcceptProb(sensitivity: number): number {
   const sens = clamp(sensitivity || 1, 0.4, 2.2);
-  return clamp(0.75 / Math.pow(sens, 0.4), 0.6, 0.85);
+  return clamp(0.58 / Math.pow(sens, 0.35), 0.46, 0.72);
 }
 
 interface ActiveKey {
@@ -232,6 +231,14 @@ export class NoteEventTracker {
       if (this.active.has(midi) || this.suppressed.has(midi)) continue;
 
       if (this.confirmFrames <= 1) {
+        const releasedAt = this.lastReleaseAt.get(midi);
+        const tooSoon =
+          releasedAt !== undefined &&
+          frame.atMs - releasedAt < this.releaseCooldownMs;
+        if (tooSoon) {
+          this.suppressed.add(midi);
+          continue;
+        }
         if (prob < this.acceptProb || !this.isAccepted(frame, midi)) continue;
         this.active.set(midi, {
           onsetMs: frame.atMs,

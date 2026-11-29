@@ -135,6 +135,7 @@ export default function App() {
 
   // Overlays & UI state
   const [toolbarCollapsed, setToolbarCollapsed] = useState<boolean>(false);
+  const [showMeasureRail, setShowMeasureRail] = useState<boolean>(false);
   const [isLocked, setIsLocked] = useState<boolean>(false);
   const [showLibrary, setShowLibrary] = useState<boolean>(false);
   const [showMicModal, setShowMicModal] = useState<boolean>(false);
@@ -856,6 +857,7 @@ export default function App() {
       // is actually listening, and pause it during Écoute playback or when
       // the transport is idle. setDetectionActive is a cheap no-op otherwise.
       const micShouldListen =
+        tp.settings.inputMode === 'mic' &&
         tp.micActive &&
         !tp.midiConnected &&
         (tp.practiceMode === 'free' ||
@@ -863,7 +865,7 @@ export default function App() {
           (pb.isPlaying &&
             (tp.practiceMode === 'wait' || tp.practiceMode === 'rhythm')));
       micAudioInputService.setDetectionActive(micShouldListen);
-      if (tp.micActive && !tp.midiConnected) {
+      if (tp.settings.inputMode === 'mic' && tp.micActive && !tp.midiConnected) {
         if (tp.practiceMode === 'free' || (tp.practiceMode === 'listen' && !pb.isPlaying)) {
           const freeMic = micAudioInputService.pollFreePolyphonicNotes();
           if (freeMic.liveLevel > 0) latestMicLevel = freeMic.liveLevel;
@@ -956,7 +958,8 @@ export default function App() {
 
         // 1. Adaptive Wait Mode Evaluation
         if (tp.practiceMode === 'wait') {
-          const isMicOnly = tp.micActive && !tp.midiConnected;
+          const isMicOnly =
+            tp.settings.inputMode === 'mic' && tp.micActive && !tp.midiConnected;
           const requireHoldEffective = isMicOnly ? false : tp.settings.waitRequireHold;
           const effectiveHeldMidis = isMicOnly
             ? new Set([...pb.activeHeldMidis, ...latchedWaitMicMidisRef.current])
@@ -1088,13 +1091,15 @@ export default function App() {
 
           autoCursorRef.current.drain(schedulingNotes, scheduleLimit, (n) => {
             const active = isHandActive(n.hand, tp.settings.handMode);
+            const micListeningNow =
+              tp.settings.inputMode === 'mic' && tp.micActive && !tp.midiConnected;
             const shouldAutoPlay =
               (tp.practiceMode === 'listen' && active) ||
               (tp.practiceMode !== 'listen' &&
                 !active &&
                 tp.settings.otherHandAccompaniment &&
                 tp.settings.handMode !== 'both' &&
-                !tp.micActive);
+                !micListeningNow);
 
             if (!shouldAutoPlay) return;
             if (triggeredListenIdsRef.current.has(n.id)) return;
@@ -1105,7 +1110,7 @@ export default function App() {
               0,
               (n.time - pb.currentTime) / musicalTempo - hardwareLatencySec
             );
-            if (tp.micActive) {
+            if (micListeningNow) {
               micAudioInputService.notifySynthPlayback(320);
             }
             audioEngine.playNote(
@@ -1130,7 +1135,7 @@ export default function App() {
               lastMetronomeBeatRef.current = beatIdx;
               const isDownbeat = beatIdx % beatsPerBar === 0;
               // Mute audible speaker metronome when cable-free Mic is listening (visual pulse instead!)
-              if (!tp.micActive || tp.midiConnected) {
+              if (tp.settings.inputMode !== 'mic' || !tp.micActive || tp.midiConnected) {
                 audioEngine.playMetronomeClick(isDownbeat);
               }
               setMetronomeVisualBeat({ tick: (beatIdx % beatsPerBar) + 1, accent: isDownbeat });
@@ -1460,11 +1465,13 @@ export default function App() {
       {/* Sleek Studio Top Toolbar */}
       <TopToolbar
         piece={activePiece}
+        inputMode={settings.inputMode}
         midiStatus={midiStatus}
         micStatus={micStatus}
         practiceMode={practiceMode}
         handMode={settings.handMode}
         showSheetMusic={settings.showSheetMusic}
+        showMeasureRail={showMeasureRail}
         collapsed={toolbarCollapsed}
         onToggleCollapse={() => setToolbarCollapsed((c) => !c)}
         onChangeMode={(m) => {
@@ -1481,28 +1488,14 @@ export default function App() {
         onToggleSheetMusic={() =>
           updateSettings({ showSheetMusic: !settings.showSheetMusic })
         }
+        onToggleMeasureRail={() => setShowMeasureRail((v) => !v)}
         onOpenLibrary={() => setShowLibrary(true)}
-        onOpenMicCalibration={() => setShowMicModal(true)}
+        onOpenInputModal={() => setShowMicModal(true)}
         onOpenEditor={() => setShowEditor(true)}
         onOpenSettings={() => setShowSettings(true)}
         onOpenScore={() => setShowScoreModal(true)}
         onLockScreen={() => setIsLocked(true)}
       />
-
-      {/* Minimal Measure & Loop Scrubber Rail (hidden in Free-Play mode) */}
-      {!toolbarCollapsed && practiceMode !== 'free' && (
-        <MeasureTimeline
-          piece={activePiece}
-          currentMeasure={currentMeasure}
-          loopEnabled={loopEnabled}
-          loopStartMeasure={loopStartMeasure}
-          loopEndMeasure={loopEndMeasure}
-          measureErrors={measureErrors}
-          onToggleLoop={handleToggleLoop}
-          onSetLoopRange={handleSetLoopRange}
-          onJumpToMeasure={handleJumpToMeasure}
-        />
-      )}
 
       {/* Optional Synchronized Sheet Music (Sol / Fa) */}
       {settings.showSheetMusic && practiceMode !== 'free' && (
@@ -1517,7 +1510,7 @@ export default function App() {
         />
       )}
 
-      {/* Main Falling Notes / Live Free-Play Stage */}
+      {/* Main Falling Notes / Live Free-Play Stage (~80% height with WebGL PixiJS 8) */}
       <main className="flex-1 min-h-0 relative overflow-hidden">
         <FallingNotesCanvas
           notes={sortedNotes}
@@ -1537,14 +1530,35 @@ export default function App() {
           loopEnabled={loopEnabled}
           loopStartTime={loopBounds.startTime}
           loopEndTime={loopBounds.endTime}
+          pieceDuration={activePiece.duration}
+          splitPoint={activePiece.splitPoint}
           isPlaying={isPlaying}
           syncTime={sheetTime}
           onScrubDeltaSec={handleScrubDelta}
         />
 
+        {/* Collapsible Measure & Loop Scrubber Overlay (hidden in Free-Play mode) */}
+        {showMeasureRail && !toolbarCollapsed && practiceMode !== 'free' && (
+          <MeasureTimeline
+            piece={activePiece}
+            currentMeasure={currentMeasure}
+            loopEnabled={loopEnabled}
+            loopStartMeasure={loopStartMeasure}
+            loopEndMeasure={loopEndMeasure}
+            measureErrors={measureErrors}
+            onToggleLoop={handleToggleLoop}
+            onSetLoopRange={handleSetLoopRange}
+            onJumpToMeasure={handleJumpToMeasure}
+          />
+        )}
+
         {/* Live Do Ré Mi & Chord Readout in Free-Play or Écoute when playing keys */}
         {livePlayReadout && (
-          <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 px-4 py-1.5 rounded-full glass-pill shadow-2xl">
+          <div
+            className={`pointer-events-none absolute left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 px-4 py-1.5 rounded-full glass-pill shadow-2xl ${
+              showMeasureRail && practiceMode !== 'free' ? 'top-11' : 'top-3'
+            }`}
+          >
             <span className="text-xs font-bold text-white font-mono-tabular">
               {livePlayReadout.noteNames}
             </span>
@@ -1608,9 +1622,14 @@ export default function App() {
         isLoopPausing={isLoopPausing}
         tempoPercent={tempoPercent}
         baseBpm={activePiece.bpm}
+        currentMeasure={currentMeasure}
+        totalMeasures={activePiece.totalMeasures}
+        loopEnabled={loopEnabled}
+        loopStartMeasure={loopStartMeasure}
+        loopEndMeasure={loopEndMeasure}
         autoProgressEnabled={settings.autoProgressEnabled}
         metronomeEnabled={settings.metronomeEnabled}
-        micActive={micStatus.active}
+        micActive={settings.inputMode === 'mic' && micStatus.active}
         visualIntensity={settings.visualIntensity}
         freeLiveNotesCount={freeLiveNotesCount}
         onTogglePlay={() => {
@@ -1628,6 +1647,8 @@ export default function App() {
           setTempoPercent(pct);
           persistPiecePreferences({ lastTempoPercent: pct });
         }}
+        onToggleLoop={handleToggleLoop}
+        onToggleMeasureRail={() => setShowMeasureRail((v) => !v)}
         onToggleAutoProgress={() =>
           updateSettings({ autoProgressEnabled: !settings.autoProgressEnabled })
         }
@@ -1665,13 +1686,34 @@ export default function App() {
       {/* Screen Lock Guard */}
       {isLocked && <LockOverlay onUnlock={() => setIsLocked(false)} />}
 
-      {/* Cable-free Microphone Calibration Modal */}
+      {/* Piano Input Source Modal (MIDI Cable default + Cable-free Acoustic Mic) */}
       {showMicModal && (
         <CalibrationMicroModal
+          inputMode={settings.inputMode}
+          midiStatus={midiStatus}
           micStatus={micStatus}
+          onSelectInputMode={(mode) => {
+            updateSettings({ inputMode: mode });
+            if (mode === 'midi' && micAudioInputService.isActive()) {
+              micAudioInputService.stop();
+              setMicStatus((prev) => ({ ...prev, active: false, liveLevel: 0 }));
+            }
+          }}
+          onRefreshMidi={async () => {
+            const st = await webMidiService.rescan();
+            setMidiStatus(st);
+            showNotice(
+              st.connected
+                ? `Câble MIDI détecté : ${st.deviceNames.join(', ')}`
+                : 'Aucun câble MIDI détecté pour le moment'
+            );
+          }}
           onMicActivated={(st) => {
             setMicStatus(st);
-            showNotice('Micro sans câble activé (flux brut)');
+            if (st.active) {
+              updateSettings({ inputMode: 'mic' });
+              showNotice('Micro sans câble activé (détection PitchPlease)');
+            }
           }}
           onMicStopped={() => {
             setMicStatus({
@@ -1681,7 +1723,7 @@ export default function App() {
               liveLevel: 0,
               sampleRate: 48000,
             });
-            showNotice('Microphone coupé');
+            showNotice('Microphone coupé · Câble MIDI actif');
           }}
           onCalibrationSaved={() => {
             setMicStatus((prev) => ({

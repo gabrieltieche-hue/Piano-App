@@ -1,6 +1,7 @@
 export type Hand = 'right' | 'left';
 export type HandSelection = 'both' | 'right' | 'left';
 export type PracticeMode = 'free' | 'listen' | 'wait' | 'rhythm';
+export type InputMode = 'midi' | 'mic';
 export type VisualIntensity = 'full' | 'subtle' | 'minimal';
 export type SourceFormat = 'starter' | 'midi' | 'musicxml' | 'pdf' | 'image';
 
@@ -72,6 +73,7 @@ export interface SessionRecord {
 }
 
 export interface PracticeSettings {
+  inputMode: InputMode;
   rightHandColor: string;
   leftHandColor: string;
   keyboardZoomMode: '88' | 'auto';
@@ -94,6 +96,7 @@ export interface PracticeSettings {
 }
 
 export const DEFAULT_PRACTICE_SETTINGS: PracticeSettings = {
+  inputMode: 'midi',
   rightHandColor: '#38BDF8', // Opal Cyan
   leftHandColor: '#F59E0B', // Warm Amber Gold
   keyboardZoomMode: '88',

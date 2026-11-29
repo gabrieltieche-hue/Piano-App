@@ -93,7 +93,7 @@ export const VirtualKeyboard: React.FC<VirtualKeyboardProps> = ({
   return (
     <div
       data-testid="virtual-keyboard"
-      className="relative w-full h-[132px] sm:h-[152px] md:h-[168px] bg-[#04060B] select-none touch-none shrink-0 flex flex-col"
+      className="relative w-full h-[116px] sm:h-[130px] md:h-[142px] bg-[#04060B] select-none touch-none shrink-0 flex flex-col"
       aria-label={`Clavier virtuel ${layout.keys.length} touches en Do Ré Mi`}
     >
       {/* Classic Grand Piano Crimson Velvet Felt Strip */}
@@ -172,7 +172,7 @@ export const VirtualKeyboard: React.FC<VirtualKeyboardProps> = ({
                       showAlways ? 'inline' : 'hidden md:inline'
                     } ${
                       totalWhite > 40
-                        ? 'text-[7px] md:text-[7.5px] xl:text-[8.5px]'
+                        ? 'text-[6.5px] md:text-[7px] xl:text-[7.5px] 2xl:text-[8.5px]'
                         : 'text-[10px] sm:text-[11px]'
                     } ${
                       isPressed

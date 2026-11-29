@@ -19,6 +19,7 @@
     font-family: var(--font-sans);
     -webkit-tap-highlight-color: transparent;
     overscroll-behavior: none;
+    overflow: clip;
   }
 
   .font-mono-tabular {
@@ -64,7 +65,7 @@
 .app-shell {
   background-color: #03050b;
   isolation: isolate;
-  overflow: hidden;
+  overflow: clip;
 }
 
 /*

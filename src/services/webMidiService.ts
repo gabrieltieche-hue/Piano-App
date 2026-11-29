@@ -47,6 +47,13 @@ class WebMidiManager {
     }
   }
 
+  public async rescan(): Promise<MidiDeviceStatus> {
+    if (!this.access && this.callbacks) {
+      return this.init(this.callbacks);
+    }
+    return this.refreshInputs();
+  }
+
   public refreshInputs(): MidiDeviceStatus {
     if (!this.access) {
       const empty: MidiDeviceStatus = {

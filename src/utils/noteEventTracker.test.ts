@@ -16,14 +16,21 @@ const frame = (
   accept,
 });
 
-test('sensitivity sits at 0.75 at 1× and spans 0.60 .. 0.85', () => {
-  assert.ok(Math.abs(sensitivityToAcceptProb(1) - 0.75) < 1e-6);
+test('sensitivity sits at 0.58 at 1× and spans 0.46 .. 0.72', () => {
+  assert.ok(Math.abs(sensitivityToAcceptProb(1) - 0.58) < 1e-6);
   assert.ok(sensitivityToAcceptProb(0.5) > sensitivityToAcceptProb(1.5));
-  assert.equal(sensitivityToAcceptProb(0.1), 0.85);
-  assert.equal(sensitivityToAcceptProb(5), 0.6);
+  assert.equal(sensitivityToAcceptProb(0.1), 0.72);
+  assert.equal(sensitivityToAcceptProb(5), 0.46);
 });
 
-test('a single isolated frame never sounds (confirmation)', () => {
+test('default confirmFrames=1 triggers immediately without double-filtering', () => {
+  const tracker = new NoteEventTracker();
+  const hit = tracker.update(frame(1000, [[60, 0.62]]));
+  assert.deepEqual(hit.onsets.map((e) => e.midi), [60]);
+  assert.deepEqual(hit.activeMidis, [60]);
+});
+
+test('a single isolated frame never sounds when confirmFrames=2 is requested', () => {
   const tracker = new NoteEventTracker({ confirmFrames: 2 });
   const ghost = tracker.update(frame(1000, [[66, 0.95]]));
   assert.deepEqual(ghost.onsets, []);
@@ -48,8 +55,7 @@ test('a confirmed key sounds on the second frame with the first frame time', () 
 
 test('a held key sounds once and stays active', () => {
   const tracker = new NoteEventTracker();
-  tracker.update(frame(1000, [[60, 0.9]]));
-  const first = tracker.update(frame(1012, [[60, 0.9]]));
+  const first = tracker.update(frame(1000, [[60, 0.9]]));
   assert.deepEqual(first.onsets.map((event) => event.midi), [60]);
   assert.deepEqual(first.releases, []);
 
@@ -61,7 +67,6 @@ test('a held key sounds once and stays active', () => {
 test('a key is released only after the debounce frames', () => {
   const tracker = new NoteEventTracker({ releaseFrames: 2 });
   tracker.update(frame(1000, [[64, 0.9]]));
-  tracker.update(frame(1012, [[64, 0.9]]));
 
   const firstMiss = tracker.update(frame(1024, []));
   assert.deepEqual(firstMiss.releases, []);
@@ -180,18 +185,17 @@ test('flush releases every sounding key exactly once', () => {
 test('a note re-heard right after its release is not duplicated', () => {
   const tracker = new NoteEventTracker({ releaseFrames: 1, releaseCooldownMs: 100 });
   tracker.update(frame(1000, [[60, 0.9]]));
-  tracker.update(frame(1012, [[60, 0.9]]));
   tracker.update(frame(1100, []));
 
   // A damper thump / knock re-triggers the same pitch 60 ms later.
-  tracker.update(frame(1160, [[60, 0.85]]));
-  const ghost = tracker.update(frame(1172, [[60, 0.85]]));
-  assert.deepEqual(ghost.onsets, []);
-  assert.deepEqual(ghost.activeMidis, []);
+  const ghost1 = tracker.update(frame(1160, [[60, 0.85]]));
+  const ghost2 = tracker.update(frame(1172, [[60, 0.85]]));
+  assert.deepEqual(ghost1.onsets, []);
+  assert.deepEqual(ghost2.onsets, []);
+  assert.deepEqual(ghost2.activeMidis, []);
 
   // The model drops the key; a deliberate strike well after the cooldown works.
   tracker.update(frame(1200, []));
-  tracker.update(frame(1400, [[60, 0.9]]));
-  const real = tracker.update(frame(1412, [[60, 0.9]]));
+  const real = tracker.update(frame(1400, [[60, 0.9]]));
   assert.deepEqual(real.onsets.map((event) => event.midi), [60]);
 });

@@ -63,7 +63,7 @@ export const MeasureTimeline: React.FC<MeasureTimelineProps> = ({
   };
 
   return (
-    <div className="w-full h-[36px] px-4 bg-[#070B16]/85 border-b border-white/[0.05] flex items-center gap-3 shrink-0">
+    <div className="absolute top-0 left-0 right-0 z-20 h-[34px] px-3 bg-[#070B16]/90 border-b border-white/[0.08] backdrop-blur-md flex items-center gap-2.5">
       {/* Minimal loop controls */}
       <div className="flex items-center gap-1 shrink-0">
         <button
